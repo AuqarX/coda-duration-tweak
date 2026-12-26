@@ -1,7 +1,7 @@
-// CodaDurationTweak — 波3：NCBL + QQ 双平台时长上报 + 同步开关 + 简易日志
-// 0.3.2-probe：汽水凭证定位探针（只记名不记值，[probe] 进简易日志）
+// CodaDurationTweak — 网易云 + QQ + 汽水三平台时长同步 + 同步开关 + 简易日志
+// 0.4.0：新增汽水音乐时长同步（applog + 最近播放），删汽水探针
 //
-// 目标：给 Coda 注入后实现 Cyanic 同款网易云 NCBL + QQ 听歌时长上报（一期同平台双报）。
+// 目标：给 Coda 注入后实现同平台听歌时长同步：网易云 NCBL、QQ、汽水。
 //   1. swizzle -[MPNowPlayingInfoCenter setNowPlayingInfo:] 拿切歌/播放/暂停边沿；
 //   2. 监听 Application Support/Coda/player-state.json 拿准确歌曲 id/平台/进度；
 //   3. 读 Keychain music.savedAccounts.v1，凭证现读现用，日志绝不记录凭证值；
@@ -11,7 +11,11 @@
 //      （线缆层移植 Cyanic NeteaseNCBL.swift / QQDurationReporter.swift 上报子集，
 //      段会计口径同 Cyanic：暂停/切歌结算、误触 <5s 不报、每日 24h 上限、
 //      发送前失败进待补队列落盘补发，可能已达服务端者永不重发）；
-//   6. 日志页双开关（网易云/QQ 时长同步，默认开，关则不结算不上报、待补保留）
+//   6. 汽水曲目走字节 applog（audio_play / player_metrics progressed /
+//      audio_over / audio_finish，协议字段对照 libresoda report.rs 与
+//      SodaM play_report.rs 自己实现）+ 最近播放写入；汽水按周结算，
+//      applog 实时发、服务端聚合，官方是否计入以周结算对数为准；
+//   7. 日志页三开关（网易云/QQ/汽水时长同步，默认开，关则不结算不上报、待补保留）
 //      与简易日志模式（默认简易，只显 boot/同步/上报结果/待补）。
 //
 // 设计依据（Coda 0.1.7 源码核查 + 波1 真机日志）：
@@ -38,7 +42,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.3.2-probe";
+static NSString *const CDTVersion = @"0.4.0";
 
 // ---------------------------------------------------------------- 日志
 
@@ -67,6 +71,7 @@ static BOOL CDTBoolDefault(NSString *key, BOOL fallback) {
 }
 static BOOL CDTNetEaseSyncEnabled(void) { return CDTBoolDefault(@"cdt.neteaseSync", YES); }
 static BOOL CDTQQSyncEnabled(void) { return CDTBoolDefault(@"cdt.qqSync", YES); }
+static BOOL CDTQishuiSyncEnabled(void) { return CDTBoolDefault(@"cdt.qishuiSync", YES); }
 static BOOL CDTSimpleLogEnabled(void) { return CDTBoolDefault(@"cdt.simpleLog", YES); }
 
 static void CDTLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
@@ -417,6 +422,11 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 @property (nonatomic, assign) BOOL qqReportedAny; // 本曲已结算过段（首段回写最近播放）
 @property (nonatomic, strong) NSString *lastQQResult;
 @property (nonatomic, assign) BOOL flushingQQPending;
+// 汽水身份与上报状态（trackID 来自 pluginData._id，真机实证）
+@property (nonatomic, strong) NSString *qishuiTrackID;
+@property (nonatomic, assign) BOOL qishuiProgressReported; // 本曲首次进度已报
+@property (nonatomic, strong) NSString *lastQishuiResult;
+@property (nonatomic, assign) BOOL flushingQishuiPending;
 + (instancetype)shared;
 - (void)start;
 - (NSString *)statusSummary;
@@ -432,6 +442,11 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (void)flushQQPendingSegments;
 - (NSMutableArray<NSDictionary *> *)qqPendingSegments;
 - (NSDictionary *)sendQQSegment:(NSDictionary *)segment;
+- (void)settleQishuiSegmentFinal:(BOOL)final completed:(BOOL)completed;
+- (void)flushQishuiPendingSegments;
+- (NSMutableArray<NSDictionary *> *)qishuiPendingSegments;
+- (NSDictionary *)sendQishuiSegment:(NSDictionary *)segment;
+- (void)enqueueQishuiSegment:(NSDictionary *)segment;
 - (NSDictionary *)qqHTTP:(NSURLRequest *)request;
 - (NSString *)qqPersisted:(NSString *)key generator:(NSString * (^)(void))generator;
 - (NSString *)randomHex:(NSUInteger)byteCount uppercase:(BOOL)uppercase;
@@ -439,9 +454,6 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (NSString *)dailyDateKey;
 - (void)pollStateFile;
 - (void)nowPlayingInfoChanged:(NSDictionary *)info;
-- (void)runProbe:(NSString *)reason;
-- (void)probeKeychainAccounts;
-- (void)probeApplicationSupport;
 @end
 
 @implementation CDTObserver
@@ -455,7 +467,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 
 - (NSString *)statusSummary {
     return [NSString stringWithFormat:
-        @"版本 %@\n当前歌曲：%@ — %@\n平台：%@（%@）\n时长 %.0fs，状态文件进度 %.0fs\n播放中：%@\n网易云同步：%@，NCBL 待补 %lu 段，最近结果 %@\nQQ 同步：%@，QQ 待补 %lu 段，最近结果 %@\n凭证枚举：\n%@",
+        @"版本 %@\n当前歌曲：%@ — %@\n平台：%@（%@）\n时长 %.0fs，状态文件进度 %.0fs\n播放中：%@\n网易云同步：%@，NCBL 待补 %lu 段，最近结果 %@\nQQ 同步：%@，QQ 待补 %lu 段，最近结果 %@\n汽水同步：%@，汽水待补 %lu 段，最近结果 %@\n凭证枚举：\n%@",
         CDTVersion,
         self.trackName ?: @"（无）", self.artistName ?: @"",
         self.platform ?: @"（未知）", self.identityKey ?: @"（无）",
@@ -467,6 +479,9 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
         CDTQQSyncEnabled() ? @"开" : @"关",
         (unsigned long)[self qqPendingSegments].count,
         self.lastQQResult ?: @"（暂无）",
+        CDTQishuiSyncEnabled() ? @"开" : @"关",
+        (unsigned long)[self qishuiPendingSegments].count,
+        self.lastQishuiResult ?: @"（暂无）",
         self.credentialSummary.count ? [self.credentialSummary componentsJoinedByString:@"\n"] : @"（未枚举到）"];
 }
 
@@ -596,42 +611,6 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
     NSString *qqMid = [platform isEqualToString:@"qq"] ? [self stringValue:handle] : nil;
     long long qqSongID = [[self stringValue:pluginData[@"qqSongId"]] longLongValue];
 
-    // 汽水探针：字段名清单（只名不值），每种结构签名只记一次。
-    if ([platform isEqualToString:@"qishui"]) {
-        static NSMutableSet<NSString *> *qishuiSignatures;
-        static dispatch_once_t qishuiOnce;
-        dispatch_once(&qishuiOnce, ^{ qishuiSignatures = [NSMutableSet set]; });
-        NSMutableArray<NSString *> *nested = [NSMutableArray array];
-        for (NSString *key in [platformSong.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-            id value = platformSong[key];
-            if ([value isKindOfClass:[NSDictionary class]]) {
-                NSDictionary *dict = (NSDictionary *)value;
-                [nested addObject:[NSString stringWithFormat:@"%@.{%@}", key,
-                    [[dict.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]]];
-            }
-        }
-        for (NSString *key in [pluginData.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-            id value = pluginData[key];
-            if ([value isKindOfClass:[NSDictionary class]]) {
-                NSDictionary *dict = (NSDictionary *)value;
-                [nested addObject:[NSString stringWithFormat:@"pluginData.%@.{%@}", key,
-                    [[dict.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]]];
-            }
-        }
-        NSString *signature = [NSString stringWithFormat:@"%@|%@|%@",
-            [[platformSong.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","],
-            [[pluginData.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","],
-            [nested componentsJoinedByString:@";"]];
-        if (![qishuiSignatures containsObject:signature]) {
-            [qishuiSignatures addObject:signature];
-            CDTLog(@"[probe] 汽水歌字段 track={%@} platformSong={%@} pluginData={%@} 嵌套=%@",
-                   [[track.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","],
-                   [[platformSong.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","],
-                   pluginData ? [[pluginData.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","] : @"（无）",
-                   nested.count ? [nested componentsJoinedByString:@" "] : @"（无）");
-        }
-    }
-
     BOOL changed = ![identity isEqualToString:self.identityKey];
     if (changed && self.identityKey) {
         // 切歌先结算上一曲（实际收听接近全长按 playend，否则 interrupt；
@@ -652,6 +631,9 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
         self.qqMediaMid = qqMediaMid;
         self.qqSongID = qqSongID;
         self.qqReportedAny = NO;
+        self.qishuiTrackID = [platform isEqualToString:@"qishui"]
+            ? [self stringValue:handle] : nil;
+        self.qishuiProgressReported = NO;
         self.neteaseTrackID = neteaseTrackID;
         self.neteaseAlbumID = albumID;
         self.trackFee = fee;
@@ -664,7 +646,6 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
                name, self.artistName, platform, identity,
                self.duration, self.stateProgress, (long)fee,
                qqMediaMid ? @"有" : @"无");
-        if ([platform isEqualToString:@"qishui"]) [self runProbe:@"播到汽水歌"];
         [self maybeReportStart];
     } else if (self.duration > 0 && self.accumulatedSeconds >= self.duration - 2
                && self.stateProgress < self.duration / 2) {
@@ -674,6 +655,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
         self.reportedSeconds = 0;
         self.startReported = NO;
         self.qqReportedAny = NO;
+        self.qishuiProgressReported = NO;
         self.sessionClosed = NO;
         self.anchorUptime = self.playing ? NSProcessInfo.processInfo.systemUptime : 0;
         CDTLog(@"[state] 单曲循环重播 %@ id=%@", name, identity);
@@ -754,105 +736,6 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 }
 
 
-#pragma mark - 汽水探针（只记名不记值）
-
-// 节流：boot/回前台/播到汽水歌都会触发，30 秒内只跑一次，
-// 保证登录汽水后不用重启也能扫到新落的凭证位置。
-- (void)runProbe:(NSString *)reason {
-    static NSDate *lastRun;
-    NSDate *now = [NSDate date];
-    if (lastRun && [now timeIntervalSinceDate:lastRun] < 30) return;
-    lastRun = now;
-    CDTLog(@"[probe] 开始（%@）", reason);
-    [self probeKeychainAccounts];
-    [self probeApplicationSupport];
-    CDTLog(@"[probe] 结束");
-}
-
-// 枚举本进程可读的全部 Keychain 条目：只取 service/account/accessGroup 名，
-// 不取 data。汽水凭证若不在 music-accounts，会在这里露头。
-- (void)probeKeychainAccounts {
-    NSArray *classes = @[(__bridge id)kSecClassGenericPassword,
-                         (__bridge id)kSecClassInternetPassword];
-    for (id secClass in classes) {
-        NSDictionary *query = @{
-            (__bridge id)kSecClass: secClass,
-            (__bridge id)kSecReturnAttributes: @YES,
-            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
-        };
-        CFTypeRef result = NULL;
-        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
-        if (status != errSecSuccess || !result) {
-            CDTLog(@"[probe] Keychain %@ 枚举失败 status=%d",
-                   [secClass isEqual:(__bridge id)kSecClassGenericPassword] ? @"generic" : @"internet",
-                   (int)status);
-            continue;
-        }
-        NSArray *items = (__bridge_transfer NSArray *)result;
-        NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *byService = [NSMutableDictionary dictionary];
-        for (id entry in items) {
-            if (![entry isKindOfClass:[NSDictionary class]]) continue;
-            NSDictionary *item = (NSDictionary *)entry;
-            NSString *service = [self stringValue:item[(__bridge id)kSecAttrService]]
-                ?: [self stringValue:item[(__bridge id)kSecAttrServer]] ?: @"（无service）";
-            NSString *account = [self stringValue:item[(__bridge id)kSecAttrAccount]] ?: @"（无account）";
-            NSMutableSet<NSString *> *accounts = byService[service];
-            if (!accounts) { accounts = [NSMutableSet set]; byService[service] = accounts; }
-            [accounts addObject:account];
-        }
-        CDTLog(@"[probe] Keychain %@ 共 %lu 条、%lu 个 service",
-               [secClass isEqual:(__bridge id)kSecClassGenericPassword] ? @"generic" : @"internet",
-               (unsigned long)items.count, (unsigned long)byService.count);
-        for (NSString *service in [byService.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-            NSArray<NSString *> *accounts = [[byService[service] allObjects]
-                sortedArrayUsingSelector:@selector(compare:)];
-            CDTLog(@"[probe] Keychain service=%@ account %lu 个：%@",
-                   service, (unsigned long)accounts.count,
-                   [accounts componentsJoinedByString:@", "]);
-        }
-    }
-}
-
-// Application Support 三层内目录/文件名清单（只名，目录带 / 后缀），
-// 按父目录分行、封顶 600 条。插件登录态常落在这里的文件里。
-- (void)probeApplicationSupport {
-    NSString *support = NSSearchPathForDirectoriesInDomains(
-        NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
-    if (!support) { CDTLog(@"[probe] Application Support 路径取不到"); return; }
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    __block NSUInteger total = 0;
-    __block void (^walk)(NSString *, NSString *, NSInteger) = nil;
-    walk = ^(NSString *dir, NSString *rel, NSInteger depth) {
-        if (depth > 3 || total >= 600) return;
-        NSArray<NSString *> *names = [[fm contentsOfDirectoryAtPath:dir error:nil]
-            sortedArrayUsingSelector:@selector(compare:)];
-        if (!names.count) return;
-        NSMutableArray<NSString *> *shown = [NSMutableArray array];
-        for (NSString *name in names) {
-            BOOL isDir = NO;
-            [fm fileExistsAtPath:[dir stringByAppendingPathComponent:name] isDirectory:&isDir];
-            [shown addObject:isDir ? [name stringByAppendingString:@"/"] : name];
-            total++;
-            if (total >= 600) break;
-        }
-        [lines addObject:[NSString stringWithFormat:@"%@：%@",
-            rel.length ? rel : @"(根)", [shown componentsJoinedByString:@", "]]];
-        for (NSString *name in names) {
-            if (total >= 600) break;
-            NSString *path = [dir stringByAppendingPathComponent:name];
-            BOOL isDir = NO;
-            if ([fm fileExistsAtPath:path isDirectory:&isDir] && isDir) {
-                walk(path, rel.length ? [rel stringByAppendingPathComponent:name] : name, depth + 1);
-            }
-        }
-    };
-    walk(support, @"", 1);
-    CDTLog(@"[probe] Application Support 清单共 %lu 条%@",
-           (unsigned long)total, total >= 600 ? @"（已封顶截断）" : @"");
-    for (NSString *line in lines) CDTLog(@"[probe] 文件 %@", line);
-}
-
 #pragma mark - 凭证现读（值只进请求，绝不进日志）
 
 - (NSString *)keychainService {
@@ -906,7 +789,30 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 // 播放中且当前曲为网易云原生身份时发 _plv（每曲一次；失败不重试，
 // 与 Cyanic 一致：传输失败可能已落服务端，_pld 仍照发）。
 - (void)maybeReportStart {
-    if (!self.playing || self.startReported || self.sessionClosed) return;
+    if (!self.playing || self.sessionClosed) return;
+    if ([self.platform isEqualToString:@"qishui"]) {
+        if (!CDTQishuiSyncEnabled() || !self.qishuiTrackID.length) return;
+        if (!self.startReported) {
+            self.startReported = YES;
+            [self enqueueQishuiSegment:@{
+                @"kind": @"start", @"trackID": self.qishuiTrackID,
+                @"duration": @(MAX(0, (NSInteger)llround(self.duration))),
+            }];
+            CDTLog(@"[qishui] 开播入队 trackID=%@", self.qishuiTrackID);
+        }
+        // 首次进度（官方 progressed，进度 >0.5s 只报一次）。
+        if (!self.qishuiProgressReported && self.stateProgress > 0.5) {
+            self.qishuiProgressReported = YES;
+            [self enqueueQishuiSegment:@{
+                @"kind": @"progress", @"trackID": self.qishuiTrackID,
+                @"progress": @(self.stateProgress),
+                @"duration": @(MAX(0, (NSInteger)llround(self.duration))),
+            }];
+        }
+        [self flushQishuiPendingSegments];
+        return;
+    }
+    if (self.startReported) return;
     if (!CDTNetEaseSyncEnabled()) return;
     if (![self.platform isEqualToString:@"netease"] || self.neteaseTrackID <= 0) return;
     self.startReported = YES;
@@ -938,6 +844,10 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
     if (self.sessionClosed) return;
     if ([self.platform isEqualToString:@"qq"]) {
         [self settleQQSegmentFinal:final completed:completed];
+        return;
+    }
+    if ([self.platform isEqualToString:@"qishui"]) {
+        [self settleQishuiSegmentFinal:final completed:completed];
         return;
     }
     if (!CDTNetEaseSyncEnabled()) { // 关同步：不结算不上报，已入队待补保留
@@ -2300,6 +2210,412 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
     [self maybeReportStart];
 }
 
+#pragma mark - 汽水段会计与待补队列
+//
+// 口径与 NCBL/QQ 一致（暂停结算增量、切歌结算余量、interrupt <5s 不报、
+// 曲长封顶、每日 24h 上限）。事件形态对照 libresoda report.rs / SodaM
+// play_report.rs 自己实现：开播 audio_play + 最近播放写入，首次进度
+// player_metrics(progressed)，暂停 audio_over(pause)，切歌/播完
+// audio_over(next/finished) + audio_finish + player_metrics(finish)。
+// 汽水按周结算：applog 实时发、服务端聚合，本机不攒周。
+// 不可重发原则同 QQ：attempted 先落盘，发送中死亡重启丢弃；只有发送前
+// 失败（凭证不可用/网络未送达）退避留队，可能已达服务端者终局丢弃。
+
+- (NSString *)qishuiPendingPath {
+    return [CDTLogDirectory() stringByAppendingPathComponent:@"pending-qishui.json"];
+}
+
+- (NSMutableArray<NSDictionary *> *)qishuiPendingSegments {
+    NSData *data = [NSData dataWithContentsOfFile:[self qishuiPendingPath]];
+    if (!data.length) return [NSMutableArray array];
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![parsed isKindOfClass:[NSArray class]]) return [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *segments = [NSMutableArray array];
+    for (id entry in (NSArray *)parsed) {
+        if ([entry isKindOfClass:[NSDictionary class]]) [segments addObject:entry];
+    }
+    return segments;
+}
+
+- (void)saveQishuiPendingSegments:(NSArray<NSDictionary *> *)segments {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:segments options:0 error:nil];
+    [data writeToFile:[self qishuiPendingPath] atomically:YES];
+}
+
+- (void)enqueueQishuiSegment:(NSDictionary *)segment {
+    NSMutableDictionary *pending = [segment mutableCopy];
+    pending[@"queuedAt"] = @((long long)NSDate.date.timeIntervalSince1970);
+    pending[@"attemptCount"] = @0;
+    pending[@"nextAttemptAt"] = @0;
+    pending[@"attempted"] = @NO;
+    NSMutableArray<NSDictionary *> *segments = [self qishuiPendingSegments];
+    [segments addObject:pending];
+    if (segments.count > 100) {
+        [segments removeObjectsInRange:NSMakeRange(0, segments.count - 100)];
+    }
+    [self saveQishuiPendingSegments:segments];
+}
+
+- (NSInteger)qishuiDailyReportedSeconds {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (![[defaults stringForKey:@"cdt.qishuiDailyDate"] isEqualToString:[self dailyDateKey]]) return 0;
+    return [defaults integerForKey:@"cdt.qishuiDailySeconds"];
+}
+
+- (void)addQishuiDailyReportedSeconds:(NSInteger)seconds {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:[self dailyDateKey] forKey:@"cdt.qishuiDailyDate"];
+    [defaults setInteger:[self qishuiDailyReportedSeconds] + seconds
+                  forKey:@"cdt.qishuiDailySeconds"];
+}
+
+- (void)settleQishuiSegmentFinal:(BOOL)final completed:(BOOL)completed {
+    if (!CDTQishuiSyncEnabled()) { // 关同步：不结算不上报，已入队待补保留
+        if (final) self.sessionClosed = YES;
+        return;
+    }
+    if (!self.qishuiTrackID.length) {
+        if (final) self.sessionClosed = YES;
+        return;
+    }
+    NSInteger cap = self.duration > 0 ? (NSInteger)llround(self.duration) : NSIntegerMax;
+    NSInteger cappedPlayed = MIN((NSInteger)self.accumulatedSeconds, cap);
+    NSInteger segment = cappedPlayed - self.reportedSeconds;
+    NSInteger minimum = completed ? 1 : 5;
+    if (segment < minimum || cappedPlayed >= 3 * 3600) {
+        if (final) self.sessionClosed = YES;
+        return;
+    }
+    NSInteger allowance = 24 * 3600 - [self qishuiDailyReportedSeconds];
+    if (allowance <= 0) {
+        CDTLog(@"[qishui] 今日上报已达 24 小时上限，跳过本段 trackID=%@ segment=%ld",
+               self.qishuiTrackID, (long)segment);
+        self.reportedSeconds += segment;
+        if (final) self.sessionClosed = YES;
+        return;
+    }
+    NSInteger reportSegment = MIN(segment, allowance);
+    [self enqueueQishuiSegment:@{
+        @"kind": @"duration",
+        @"trackID": self.qishuiTrackID,
+        @"seconds": @(reportSegment),
+        @"duration": @(MAX(0, (NSInteger)llround(self.duration))),
+        @"final": @(final),
+        @"completed": @(completed),
+    }];
+    CDTLog(@"[qishui] 结算入队 trackID=%@ 本段=%lds 此前已报=%lds 曲长=%.0fs %@ 待补 %lu 段",
+           self.qishuiTrackID, (long)reportSegment, (long)self.reportedSeconds,
+           self.duration, completed ? @"finished" : (final ? @"next" : @"pause"),
+           (unsigned long)[self qishuiPendingSegments].count);
+    self.reportedSeconds += segment;
+    if (final) self.sessionClosed = YES;
+    [self flushQishuiPendingSegments];
+}
+
+// 串行补发（专用队列同步跑发送链）：每轮最多尝试到期前 3 段，
+// 发送前失败退避 60s 起翻倍封顶 30min。
+- (void)flushQishuiPendingSegments {
+    if (!CDTQishuiSyncEnabled()) return; // 关同步暂停补发，待补保留
+    if (self.flushingQishuiPending) return;
+    self.flushingQishuiPending = YES;
+    static dispatch_queue_t qishuiQueue;
+    static dispatch_once_t qishuiOnce;
+    dispatch_once(&qishuiOnce, ^{
+        qishuiQueue = dispatch_queue_create("wow.caicai.coda.durationtweak.qishui",
+                                            DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(qishuiQueue, ^{
+        NSMutableArray<NSDictionary *> *segments = [self qishuiPendingSegments];
+        long long now = (long long)NSDate.date.timeIntervalSince1970;
+        NSMutableArray<NSDictionary *> *kept = [NSMutableArray array];
+        for (NSDictionary *segment in segments) {
+            if ([segment[@"attempted"] boolValue]) continue; // 发送中死亡，丢弃
+            if (now - [segment[@"queuedAt"] longLongValue] > 7 * 24 * 3600) continue;
+            [kept addObject:segment];
+        }
+        if (kept.count != segments.count) [self saveQishuiPendingSegments:kept];
+        NSInteger tried = 0;
+        while (tried < 3) {
+            if (!CDTQishuiSyncEnabled()) break;
+            segments = [self qishuiPendingSegments];
+            NSInteger index = -1;
+            for (NSInteger i = 0; i < (NSInteger)segments.count; i++) {
+                if ([segments[i][@"nextAttemptAt"] longLongValue] <= now) { index = i; break; }
+            }
+            if (index < 0) break;
+            NSMutableDictionary *segment = [segments[index] mutableCopy];
+            segment[@"attempted"] = @YES;
+            segments[index] = segment;
+            [self saveQishuiPendingSegments:segments]; // 先落盘后发送
+            tried++;
+            NSDictionary *result = [self sendQishuiSegment:segment];
+            NSInteger outcome = [result[@"outcome"] integerValue];
+            NSString *reason = result[@"reason"] ?: @"";
+            segments = [self qishuiPendingSegments];
+            NSInteger found = -1;
+            for (NSInteger i = 0; i < (NSInteger)segments.count; i++) {
+                NSDictionary *candidate = segments[i];
+                if ([candidate[@"attempted"] boolValue]
+                    && [candidate[@"queuedAt"] longLongValue] == [segment[@"queuedAt"] longLongValue]
+                    && [candidate[@"trackID"] isEqual:segment[@"trackID"]]
+                    && [candidate[@"kind"] isEqual:segment[@"kind"]]) {
+                    found = i;
+                    break;
+                }
+            }
+            if (outcome == 1) { // 发送前失败：退避留队
+                NSInteger attempts = [segment[@"attemptCount"] integerValue] + 1;
+                NSInteger delay = MIN(60 * (1 << MIN(attempts - 1, 5)), 1800);
+                segment[@"attempted"] = @NO;
+                segment[@"attemptCount"] = @(attempts);
+                segment[@"nextAttemptAt"] = @(now + delay);
+                segment[@"queuedAt"] = @(now);
+                if (found >= 0) segments[found] = segment;
+                [self saveQishuiPendingSegments:segments];
+                CDTLog(@"[qishui] 发送前失败留队 kind=%@ trackID=%@ 原因=%@ 待补剩 %lu，%lds 后重试",
+                       segment[@"kind"], segment[@"trackID"], reason,
+                       (unsigned long)segments.count, (long)delay);
+                self.lastQishuiResult = [NSString stringWithFormat:@"待补：%@", reason];
+                break;
+            }
+            if (found >= 0) [segments removeObjectAtIndex:found];
+            [self saveQishuiPendingSegments:segments];
+            if (outcome == 0) {
+                if ([segment[@"kind"] isEqualToString:@"duration"]) {
+                    [self addQishuiDailyReportedSeconds:[segment[@"seconds"] integerValue]];
+                }
+                CDTLog(@"[qishui] 已发送 kind=%@ trackID=%@%@ 待补剩 %lu",
+                       segment[@"kind"], segment[@"trackID"],
+                       [segment[@"kind"] isEqualToString:@"duration"]
+                           ? [NSString stringWithFormat:@" seconds=%@", segment[@"seconds"]] : @"",
+                       (unsigned long)segments.count);
+                self.lastQishuiResult = [segment[@"kind"] isEqualToString:@"duration"]
+                    ? [NSString stringWithFormat:@"已发送 %@s", segment[@"seconds"]]
+                    : @"已发送";
+            } else {
+                CDTLog(@"[qishui] 失败丢弃 kind=%@ trackID=%@ 原因=%@ 待补剩 %lu",
+                       segment[@"kind"], segment[@"trackID"], reason,
+                       (unsigned long)segments.count);
+                self.lastQishuiResult = [NSString stringWithFormat:@"失败：%@", reason];
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ self.flushingQishuiPending = NO; });
+    });
+}
+
+#pragma mark - 汽水 applog / 最近播放（同步跑在汽水串行队列）
+
+// 合成持久 device_id：官方 fallback 形状 100000 + 13 位数字，
+// 持久化保证跨会话归同一设备（userid 归账号）。
+- (NSString *)qishuiDeviceID {
+    return [self persistedSyntheticValueForKey:@"cdt.qishuiDeviceID" generator:^NSString * {
+        NSData *random = CDTRandomData(8);
+        uint64_t value = 0;
+        memcpy(&value, random.bytes, sizeof(value));
+        return [NSString stringWithFormat:@"100000%013llu",
+                (unsigned long long)(value % 10000000000000ULL)];
+    }];
+}
+
+- (NSDictionary *)qishuiApplogEvent:(NSString *)event params:(NSDictionary *)params {
+    NSData *json = [NSJSONSerialization dataWithJSONObject:params options:0 error:nil];
+    return @{
+        @"event": event,
+        @"params": json ? [[NSString alloc] initWithData:json
+                                                encoding:NSUTF8StringEncoding] : @"{}",
+        @"time": @((long long)NSDate.date.timeIntervalSince1970),
+    };
+}
+
+- (NSDictionary *)qishuiMediaParams:(NSString *)trackID {
+    return @{@"group_type": @"track", @"group_id": trackID, @"media_type": @"track"};
+}
+
+// 一段对应的 applog 事件组（字段对照 libresoda report.rs）。
+- (NSArray<NSDictionary *> *)qishuiEventsForSegment:(NSDictionary *)segment {
+    NSString *kind = segment[@"kind"];
+    NSString *trackID = segment[@"trackID"];
+    NSTimeInterval duration = [segment[@"duration"] doubleValue];
+    if ([kind isEqualToString:@"start"]) {
+        return @[[self qishuiApplogEvent:@"audio_play"
+                                  params:[self qishuiMediaParams:trackID]]];
+    }
+    if ([kind isEqualToString:@"progress"]) {
+        NSMutableDictionary *params = [[self qishuiMediaParams:trackID] mutableCopy];
+        params[@"type"] = @"progressed";
+        params[@"extra_data"] = [NSString stringWithFormat:@"%@",
+                                 segment[@"progress"] ?: @0];
+        params[@"duration"] = @(MAX(0, duration));
+        return @[[self qishuiApplogEvent:@"player_metrics" params:params]];
+    }
+    // duration：暂停只发 audio_over；切歌/播完补 audio_finish + finish 指标。
+    NSInteger seconds = [segment[@"seconds"] integerValue];
+    BOOL final = [segment[@"final"] boolValue];
+    BOOL completed = [segment[@"completed"] boolValue];
+    NSString *status = completed ? @"finished" : (final ? @"next" : @"pause");
+    long long playedMS = MAX(0, seconds) * 1000;
+    double totalMS = MAX(duration * 1000.0, 1.0);
+    double pct = MIN(MAX(playedMS / totalMS, 0.0), 1.0);
+    NSMutableDictionary *over = [[self qishuiMediaParams:trackID] mutableCopy];
+    over[@"duration"] = @(playedMS);
+    over[@"duration_pct"] = @(pct);
+    over[@"audio_over_status"] = status;
+    NSMutableArray<NSDictionary *> *events = [NSMutableArray arrayWithObject:
+        [self qishuiApplogEvent:@"audio_over" params:over]];
+    if (final) {
+        NSMutableDictionary *finish = [[self qishuiMediaParams:trackID] mutableCopy];
+        finish[@"duration"] = @(playedMS);
+        finish[@"duration_pct"] = @(pct);
+        finish[@"audio_finish_status"] = status;
+        finish[@"foreground_dur"] = @(playedMS);
+        finish[@"background_dur"] = @0;
+        finish[@"is_lyrics_move"] = @0;
+        finish[@"is_progress_bar_move"] = @0;
+        [events addObject:[self qishuiApplogEvent:@"audio_finish" params:finish]];
+        NSMutableDictionary *metric = [[self qishuiMediaParams:trackID] mutableCopy];
+        metric[@"type"] = @"finish";
+        metric[@"engine_version"] = @"v4";
+        metric[@"cost"] = @(playedMS);
+        metric[@"duration"] = @(MAX(0, duration));
+        metric[@"extra_data"] = @"";
+        [events addObject:[self qishuiApplogEvent:@"player_metrics" params:metric]];
+    }
+    return events;
+}
+
+// 同步 HTTP（汽水队列内）：返回 @{status, data?, error?}，
+// error 只带错误码不带凭证。HTTPShouldHandleCookies 关，cookie 手动带。
+- (NSDictionary *)qishuiHTTP:(NSMutableURLRequest *)request {
+    request.HTTPShouldHandleCookies = NO;
+    request.timeoutInterval = 20;
+    __block NSData *resultData = nil;
+    __block NSInteger status = 0;
+    __block NSError *resultError = nil;
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    config.HTTPCookieStorage = nil;
+    config.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            resultData = data;
+            status = [(NSHTTPURLResponse *)response statusCode];
+            resultError = error;
+            dispatch_semaphore_signal(semaphore);
+        }];
+    [task resume];
+    dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC));
+    [session finishTasksAndInvalidate];
+    NSMutableDictionary *result = [@{@"status": @(status)} mutableCopy];
+    if (resultData) result[@"data"] = resultData;
+    if (resultError) result[@"error"] = @(resultError.code);
+    return result;
+}
+
+// 发送一段：outcome 0=已发送 1=发送前失败留队 2=终局丢弃。
+// applog envelope 用官方 caller/user/header/events 形态带 userid+device_id
+// 归属账号（libresoda legacy_applog_body 同字段）；最近播放只在开播段写，
+// 失败不拖累 applog 结果，日志单独记。
+- (NSDictionary *)sendQishuiSegment:(NSDictionary *)segment {
+    NSDictionary<NSString *, NSString *> *credentials =
+        [self credentialsForProvider:@"qishui"];
+    NSString *cookie = credentials[@"cookie"];
+    NSString *userID = credentials[@"userid"] ?: @"";
+    if (!cookie.length && !userID.length) {
+        return @{@"outcome": @1, @"reason": @"汽水凭证不可用（未登录）"};
+    }
+    NSString *deviceID = [self qishuiDeviceID];
+    BOOL isPlaying = ![segment[@"kind"] isEqualToString:@"duration"];
+    NSDictionary *custom = @{
+        @"pc_channel": @"official",
+        @"is_playing": isPlaying ? @1 : @0,
+        @"background_type": @"foreground",
+        @"user_login_status": userID.length ? @1 : @0,
+    };
+    NSData *customJSON = [NSJSONSerialization dataWithJSONObject:custom options:0 error:nil];
+    NSDictionary *body = @{
+        @"caller": @"luna.desktop.client",
+        @"user": @{
+            @"user_unique_id": deviceID,
+            @"user_type": @12,
+            @"user_id": userID,
+            @"user_is_auth": @(userID.length > 0),
+            @"user_is_login": @(userID.length > 0),
+            @"device_id": deviceID,
+        },
+        @"header": @{
+            @"app_id": @"386088",
+            @"app_channel": @"official",
+            @"channel": @"official",
+            @"pc_channel": @"official",
+            @"app_version": @"3.8.0",
+            @"os_name": @"ios",
+            @"os_version": UIDevice.currentDevice.systemVersion ?: @"",
+            @"ab_version": @"",
+            @"resolution": @"",
+            @"custom": customJSON
+                ? [[NSString alloc] initWithData:customJSON encoding:NSUTF8StringEncoding]
+                : @"{}",
+        },
+        @"events": [self qishuiEventsForSegment:segment],
+    };
+    NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    if (!bodyData) return @{@"outcome": @2, @"reason": @"applog 组装失败"};
+    NSMutableURLRequest *request = [NSMutableURLRequest
+        requestWithURL:[NSURL URLWithString:@"https://mcs.zijieapi.com/v1/json"]];
+    request.HTTPMethod = @"POST";
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    unsigned char digest[CC_MD5_DIGEST_LENGTH];
+    CC_MD5(bodyData.bytes, (CC_LONG)bodyData.length, digest);
+    NSMutableString *stub = [NSMutableString stringWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) [stub appendFormat:@"%02X", digest[i]];
+    [request setValue:stub forHTTPHeaderField:@"X-SS-STUB"];
+    if (cookie.length) [request setValue:cookie forHTTPHeaderField:@"Cookie"];
+    request.HTTPBody = bodyData;
+    NSDictionary *response = [self qishuiHTTP:request];
+    if (response[@"error"]) {
+        NSInteger code = [response[@"error"] integerValue];
+        BOOL connectFailure = code == NSURLErrorSecureConnectionFailed
+            || code == NSURLErrorCannotConnectToHost
+            || code == NSURLErrorCannotFindHost
+            || code == NSURLErrorDNSLookupFailed
+            || code == NSURLErrorNotConnectedToInternet;
+        return @{@"outcome": connectFailure ? @1 : @2,
+                 @"reason": [NSString stringWithFormat:@"applog 网络错误 %ld", (long)code]};
+    }
+    NSInteger status = [response[@"status"] integerValue];
+    if (status < 200 || status >= 300) {
+        return @{@"outcome": @2,
+                 @"reason": [NSString stringWithFormat:@"applog HTTP %ld", (long)status]};
+    }
+    // 开播段顺带写最近播放（带手机登录 cookie，可回读验证）。
+    if ([segment[@"kind"] isEqualToString:@"start"] && cookie.length) {
+        NSDictionary *recentBody = @{@"track_ids": @[segment[@"trackID"]]};
+        NSMutableURLRequest *recent = [NSMutableURLRequest requestWithURL:
+            [NSURL URLWithString:@"https://api.qishui.com/luna/me/recently-played"]];
+        recent.HTTPMethod = @"POST";
+        [recent setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        [recent setValue:cookie forHTTPHeaderField:@"Cookie"];
+        recent.HTTPBody = [NSJSONSerialization dataWithJSONObject:recentBody
+                                                           options:0 error:nil];
+        NSDictionary *recentResponse = [self qishuiHTTP:recent];
+        NSInteger recentStatus = [recentResponse[@"status"] integerValue];
+        BOOL recentOK = !recentResponse[@"error"] && recentStatus >= 200 && recentStatus < 300;
+        if (recentOK && [recentResponse[@"data"] length]) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:recentResponse[@"data"]
+                                                          options:0 error:nil];
+            if ([parsed isKindOfClass:[NSDictionary class]]
+                && [((NSDictionary *)parsed)[@"status_code"] isKindOfClass:[NSNumber class]]) {
+                recentOK = [((NSDictionary *)parsed)[@"status_code"] integerValue] == 0;
+            }
+        }
+        CDTLog(@"[qishui] 最近播放%@ trackID=%@%@",
+               recentOK ? @"已写入" : @"写入失败", segment[@"trackID"],
+               recentOK ? @"" : [NSString stringWithFormat:@" HTTP %ld", (long)recentStatus]);
+    }
+    return @{@"outcome": @0, @"reason": @""};
+}
+
 #pragma mark - 启动
 
 - (void)start {
@@ -2307,14 +2623,15 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
            CDTVersion, NSBundle.mainBundle.bundleIdentifier ?: @"?",
            NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?");
     [self enumerateCredentials]; // 只 boot 枚举一次（波1 回前台全量枚举刷屏）
-    [self runProbe:@"boot"];
-    CDTLog(@"[sync] 网易云时长同步%@，QQ时长同步%@，简易日志%@",
+    CDTLog(@"[sync] 网易云时长同步%@，QQ时长同步%@，汽水时长同步%@，简易日志%@",
            CDTNetEaseSyncEnabled() ? @"开" : @"关",
            CDTQQSyncEnabled() ? @"开" : @"关",
+           CDTQishuiSyncEnabled() ? @"开" : @"关",
            CDTSimpleLogEnabled() ? @"开" : @"关");
     [self pollStateFile];
     [self flushPendingSegments]; // 上次进程留下的待补段先补发
     [self flushQQPendingSegments];
+    [self flushQishuiPendingSegments];
     self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
                                                         target:self
                                                       selector:@selector(pollStateFile)
@@ -2323,10 +2640,10 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
                     usingBlock:^(NSNotification *note) {
-                        [[CDTObserver shared] runProbe:@"回前台"];
                         [[CDTObserver shared] pollStateFile];
                         [[CDTObserver shared] flushPendingSegments];
                         [[CDTObserver shared] flushQQPendingSegments];
+                        [[CDTObserver shared] flushQishuiPendingSegments];
                     }];
     [center addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil
                     usingBlock:^(NSNotification *note) { CDTLog(@"[app] 进后台"); }];
@@ -2366,12 +2683,13 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 @property (nonatomic, strong) UITextView *textView;
 @property (nonatomic, strong) UISwitch *neteaseSwitch;
 @property (nonatomic, strong) UISwitch *qqSwitch;
+@property (nonatomic, strong) UISwitch *qishuiSwitch;
 @property (nonatomic, strong) UISwitch *simpleSwitch;
 @end
 
 @implementation CDTLogViewController
 
-// 简易模式只显 boot/同步开关/上报结果/待补/探针，隐藏 np/state/cred/ui 细节。
+// 简易模式只显 boot/同步开关/上报结果/待补，隐藏 np/state/cred/ui 细节。
 - (NSString *)displayedLog {
     NSString *log = [NSString stringWithContentsOfFile:CDTLogPath()
                                               encoding:NSUTF8StringEncoding error:nil] ?: @"（暂无日志）";
@@ -2380,7 +2698,7 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
     for (NSString *line in [log componentsSeparatedByString:@"\n"]) {
         if ([line containsString:@"[boot]"] || [line containsString:@"[sync]"]
             || [line containsString:@"[ncbl]"] || [line containsString:@"[qq]"]
-            || [line containsString:@"[probe]"]
+            || [line containsString:@"[qishui]"]
             || [line containsString:@"待补"]) {
             [kept addObject:line];
         }
@@ -2420,12 +2738,15 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
     self.qqSwitch = [self addSwitchRow:@"QQ时长同步" y:top + 44
                                     on:CDTQQSyncEnabled()
                                 action:@selector(qqSwitchChanged)];
-    self.simpleSwitch = [self addSwitchRow:@"简易日志" y:top + 88
+    self.qishuiSwitch = [self addSwitchRow:@"汽水时长同步" y:top + 88
+                                        on:CDTQishuiSyncEnabled()
+                                    action:@selector(qishuiSwitchChanged)];
+    self.simpleSwitch = [self addSwitchRow:@"简易日志" y:top + 132
                                         on:CDTSimpleLogEnabled()
                                     action:@selector(simpleSwitchChanged)];
     self.textView = [[UITextView alloc] initWithFrame:
-        CGRectMake(0, top + 132, self.view.bounds.size.width,
-                   self.view.bounds.size.height - top - 132)];
+        CGRectMake(0, top + 176, self.view.bounds.size.width,
+                   self.view.bounds.size.height - top - 176)];
     self.textView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.textView.editable = NO;
     self.textView.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
@@ -2450,6 +2771,13 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
     [NSUserDefaults.standardUserDefaults setBool:self.qqSwitch.on forKey:@"cdt.qqSync"];
     CDTLog(@"[sync] QQ时长同步%@", self.qqSwitch.on ? @"开" : @"关");
     if (self.qqSwitch.on) [[CDTObserver shared] flushQQPendingSegments];
+    [self refreshText];
+}
+
+- (void)qishuiSwitchChanged {
+    [NSUserDefaults.standardUserDefaults setBool:self.qishuiSwitch.on forKey:@"cdt.qishuiSync"];
+    CDTLog(@"[sync] 汽水时长同步%@", self.qishuiSwitch.on ? @"开" : @"关");
+    if (self.qishuiSwitch.on) [[CDTObserver shared] flushQishuiPendingSegments];
     [self refreshText];
 }
 
