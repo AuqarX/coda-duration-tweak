@@ -54,7 +54,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.4.9";
+static NSString *const CDTVersion = @"0.5.1";
 
 // ---------------------------------------------------------------- 日志
 
@@ -3351,6 +3351,7 @@ static UIWindow *CDTKeyWindow(void) {
 static UIView *CDTCapsuleView = nil;
 static __weak UIViewController *CDTCapsuleHostVC = nil;
 static BOOL CDTSettingsDetected = NO;
+static BOOL CDTCapsuleHiddenForSubpage = NO;
 static NSString *CDTLastDetectSignature = nil;
 
 static UIView *CDTMakeCapsuleView(void) {
@@ -3403,6 +3404,7 @@ static UIView *CDTMakeCapsuleView(void) {
 @property (nonatomic) CGRect titleFrame;     // 「设置」标题
 @property (nonatomic, strong) NSMutableSet<NSString *> *hits;
 @property (nonatomic, strong) NSMutableSet<NSString *> *strongHits; // 设置特有文本（强锚点）
+@property (nonatomic, strong) NSMutableSet<NSString *> *topTitles; // 顶栏居中标题
 @end
 @implementation CDTSettingsScan
 - (instancetype)init {
@@ -3412,6 +3414,7 @@ static UIView *CDTMakeCapsuleView(void) {
         _titleFrame = CGRectNull;
         _hits = [NSMutableSet set];
         _strongHits = [NSMutableSet set];
+        _topTitles = [NSMutableSet set];
     }
     return self;
 }
@@ -3419,6 +3422,13 @@ static UIView *CDTMakeCapsuleView(void) {
 
 static void CDTScanNoteText(CDTSettingsScan *scan, NSString *text, CGRect windowFrame, CGFloat windowWidth) {
     if (text.length == 0) return;
+    // 顶栏居中标题：根页为「设置」，二级页为该页标题（如自定义源管理）。
+    if (windowFrame.origin.y > 40 && windowFrame.origin.y < 160 &&
+        CGRectGetMidX(windowFrame) > windowWidth * 0.35 &&
+        CGRectGetMidX(windowFrame) < windowWidth * 0.65 &&
+        ![text isEqualToString:@"完成"]) {
+        [scan.topTitles addObject:text];
+    }
     if ([text isEqualToString:@"完成"] && CGRectIsNull(scan.doneFrame) &&
         windowFrame.origin.y < 200 && CGRectGetMidX(windowFrame) > windowWidth * 0.55) {
         scan.doneFrame = windowFrame;
@@ -3507,11 +3517,28 @@ static NSArray<NSValue *> *CDTTopLeftOccupants(UIView *hostView) {
     return occupants;
 }
 
+// 0.5.0 全窗口单实例（真机视频：有时出现两个胶囊）：递归扫 window，
+// 移除所有非当前实例的 cdt.capsule（旧 dylib 残留/重复挂载），返回移除数。
+static NSInteger CDTSweepStaleCapsules(UIView *view) {
+    NSInteger removed = 0;
+    for (UIView *subview in [view.subviews copy]) {
+        if (subview != CDTCapsuleView &&
+            [subview.accessibilityIdentifier isEqualToString:@"cdt.capsule"]) {
+            [subview removeFromSuperview];
+            removed++;
+            continue;
+        }
+        removed += CDTSweepStaleCapsules(subview);
+    }
+    return removed;
+}
+
 static void CDTRemoveCapsule(NSString *reason) {
     if (!CDTCapsuleView) return;
     [CDTCapsuleView removeFromSuperview];
     CDTCapsuleView = nil;
     CDTCapsuleHostVC = nil;
+    CDTCapsuleHiddenForSubpage = NO;
     CDTLog(@"[ui] 设置页胶囊已移除（%@）", reason);
 }
 
@@ -3563,6 +3590,35 @@ static void CDTSettingsWatcherTick(void) {
                detected ? @"是设置页" : @"非设置页");
     }
 
+    // 0.5.1 二级页隐藏（真机截图：胶囊带到「自定义源管理」二级页压住返回键）：
+    // 根页 host 已挂时，candidate 变成覆盖其上的 UINavigationController
+    // （真机日志进子页 candidate=UINavigationController）或导航深度>1，
+    // 即二级页，只隐藏不移除；candidate 回到根页 host 时恢复显示。
+    BOOL navDeep = [candidate isKindOfClass:[UINavigationController class]] &&
+        ((UINavigationController *)candidate).viewControllers.count > 1;
+    BOOL coveredBySubpage = CDTCapsuleView && CDTCapsuleHostVC &&
+        candidate != CDTCapsuleHostVC && isPresented &&
+        [candidate isKindOfClass:[UINavigationController class]];
+    BOOL subpageTitle = NO;
+    for (NSString *topTitle in scan.topTitles) {
+        if (![topTitle isEqualToString:@"设置"]) { subpageTitle = YES; break; }
+    }
+    if (CDTCapsuleView && (navDeep || coveredBySubpage || subpageTitle)) {
+        if (!CDTCapsuleHiddenForSubpage) {
+            CDTCapsuleHiddenForSubpage = YES;
+            CDTCapsuleView.hidden = YES;
+            CDTLog(@"[ui] 设置二级页，胶囊隐藏 candidate=%@ navDeep=%d topTitles=%@",
+                   NSStringFromClass([candidate class]), navDeep, scan.topTitles);
+        }
+        return;
+    }
+    if (CDTCapsuleView && CDTCapsuleHiddenForSubpage &&
+        candidate == CDTCapsuleHostVC) {
+        CDTCapsuleHiddenForSubpage = NO;
+        CDTCapsuleView.hidden = NO;
+        CDTLog(@"[ui] 返回设置根页，胶囊恢复");
+    }
+
     if (!detected) {
         // 0.4.9 粘性（真机 01:16:17/01:17:14：滑动后标题滚出、score 掉到 1，
         // 胶囊被移除）：同一 presented host 挂上后不因 score 掉移除，
@@ -3584,6 +3640,8 @@ static void CDTSettingsWatcherTick(void) {
     CDTSettingsDetected = YES;
 
     UIView *hostView = candidate.view;
+    NSInteger swept = CDTSweepStaleCapsules(CDTKeyWindow());
+    if (swept > 0) CDTLog(@"[ui] 胶囊单实例清理：移除旧胶囊 %ld 个", (long)swept);
     if (!CDTCapsuleView) CDTCapsuleView = CDTMakeCapsuleView();
     if (CDTCapsuleView.superview != hostView) {
         [CDTCapsuleView removeFromSuperview];
@@ -3599,16 +3657,10 @@ static void CDTSettingsWatcherTick(void) {
     // 标题也没有才贴顶 +12。
     CGFloat width = CDTCapsuleView.frame.size.width;
     CGFloat height = 38;
+    // 0.5.0 位置固定（真机视频：滑动时标题 frame 变、胶囊上下跳）：
+    // 纵坐标恒为安全区顶 +12（与「完成」同行），不跟标题/完成 frame 变。
     CGFloat x = hostView.safeAreaInsets.left + 16;
     CGFloat y = hostView.safeAreaInsets.top + 12;
-    if (!CGRectIsNull(scan.doneFrame) && hostView.window) {
-        CGRect doneInHost = [hostView.window convertRect:scan.doneFrame toView:hostView];
-        y = CGRectGetMidY(doneInHost) - height / 2;
-        height = MAX(36, MIN(44, doneInHost.size.height));
-    } else if (!CGRectIsNull(scan.titleFrame) && hostView.window) {
-        CGRect titleInHost = [hostView.window convertRect:scan.titleFrame toView:hostView];
-        y = MAX(hostView.safeAreaInsets.top + 4, titleInHost.origin.y - height - 10);
-    }
     // 让位：与已有左上元素重叠则排其右侧，右侧放不下（会撞「完成」）排其下方。
     CGRect proposed = CGRectMake(x, y, width, height);
     for (NSValue *value in CDTTopLeftOccupants(hostView)) {
