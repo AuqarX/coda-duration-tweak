@@ -153,9 +153,10 @@ static void CDTLog(NSString *format, ...) {
         CDTLog(@"[state] 根节点不是字典，跳过");
         return;
     }
-    NSDictionary *session = [root[@"session"] isKindOfClass:[NSDictionary class]] ? root[@"session"] : nil;
+    NSDictionary *rootDict = (NSDictionary *)root;
+    NSDictionary *session = [rootDict[@"session"] isKindOfClass:[NSDictionary class]] ? rootDict[@"session"] : nil;
     if (!session) {
-        CDTLog(@"[state] 无 session（队列为空或格式漂移），keys=%@", [root.allKeys componentsJoinedByString:@","]);
+        CDTLog(@"[state] 无 session（队列为空或格式漂移），keys=%@", [rootDict.allKeys componentsJoinedByString:@","]);
         return;
     }
     NSArray *tracks = [session[@"tracks"] isKindOfClass:[NSArray class]] ? session[@"tracks"] : nil;
@@ -174,8 +175,8 @@ static void CDTLog(NSString *format, ...) {
     NSArray *ar = [track[@"ar"] isKindOfClass:[NSArray class]] ? track[@"ar"] : track[@"artists"];
     if ([ar isKindOfClass:[NSArray class]]) {
         for (id entry in ar) {
-            if ([entry isKindOfClass:[NSDictionary class]] && [entry[@"name"] isKindOfClass:[NSString class]]) {
-                [artists addObject:entry[@"name"]];
+            if ([entry isKindOfClass:[NSDictionary class]] && [((NSDictionary *)entry)[@"name"] isKindOfClass:[NSString class]]) {
+                [artists addObject:((NSDictionary *)entry)[@"name"]];
             }
         }
     }
