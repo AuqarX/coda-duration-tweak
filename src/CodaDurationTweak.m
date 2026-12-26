@@ -40,6 +40,7 @@
 #import <MediaPlayer/MediaPlayer.h>
 #import <Security/Security.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <os/log.h>
 #import <CommonCrypto/CommonCrypto.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -3400,10 +3401,10 @@ static void CDTScanViewTree(CDTSettingsScan *scan, UIView *view, NSInteger depth
     CDTScanNoteText(scan, view.accessibilityLabel, windowFrame, windowWidth);
     // SwiftUI 文本多在无障碍树里，子视图 label 为空时靠这里。
     if ([view respondsToSelector:@selector(numberOfAccessibilityElements)]) {
-        NSInteger count = [(id<UIAccessibilityContainer>)view numberOfAccessibilityElements];
+        NSInteger count = ((NSInteger (*)(id, SEL))objc_msgSend)(view, @selector(numberOfAccessibilityElements));
         if (count > 0 && count < 300) {
             for (NSInteger i = 0; i < count; i++) {
-                id element = [(id<UIAccessibilityContainer>)view accessibilityElementAtIndex:i];
+                id element = ((id (*)(id, SEL, NSInteger))objc_msgSend)(view, @selector(accessibilityElementAtIndex:), i);
                 if (!element) continue;
                 scan.a11yCount++;
                 NSString *label = nil;
