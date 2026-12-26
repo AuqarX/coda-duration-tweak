@@ -15,8 +15,8 @@
 ## 波次
 
 - 波1（已真机验证）：工程骨架 + 状态观察 + 凭证枚举。只观察不上报：日志记切歌/播放/暂停边沿、状态文件身份、凭证 provider 与 key 名（绝不记凭证值）；设置页贴「时长上报」按钮看状态/日志/复制。
-- **波2（当前）**：NCBL 上报（线缆层移植 Cyanic `NeteaseNCBL.swift`：ChaCha20/RSA-256/Zstd raw 帧；段会计同 Cyanic 口径：暂停/切歌结算、interrupt <5s 不报、每日 24h 上限、失败待补队列落盘）；QQ 身份修 pluginData 路径；日志降噪（np 只记边沿、cred 只 boot 枚举）。入口为双指长按（0.8s）任意页面打开日志页。
-- 波3：QQ 上报（剥 Cyanic `QQDurationReporter` 子集 + 过期探针 + 待补队列）。
+- 波2（已真机验证）：NCBL 上报（线缆层移植 Cyanic `NeteaseNCBL.swift`：ChaCha20/RSA-256/Zstd raw 帧；段会计同 Cyanic 口径：暂停/切歌结算、interrupt <5s 不报、每日 24h 上限、失败待补队列落盘）；QQ 身份修 pluginData 路径；日志降噪（np 只记边沿、cred 只 boot 枚举）。入口为双指长按（0.8s）任意页面打开日志页。
+- **波3（当前）**：QQ 上报（移植 Cyanic `QQDurationReporter` 上报子集：QIMEI 设备引导、会话过期探针、GetSession、身份解析、vkey 补取、imusic_tj XML 上报、首段回写最近播放；发送前失败待补队列落盘+退避，可能已达服务端永不重发）；日志页加网易云/QQ 时长同步双开关（默认开，关则不结算不上报、待补保留）与简易日志模式（默认简易，只显 boot/同步/上报结果/待补，可切详细）。
 - 波4：真机对数（两平台今日时长实际增长）与修复。
 
 ## 构建 dylib
@@ -34,7 +34,15 @@ python3 tools/inject.py Coda.ipa CodaDurationTweak.dylib -o Coda-injected.ipa
 产出未签名 IPA，整包重签后安装（Feather/ESign 等自带注入的签名工具也可直接选 dylib 一起签，效果相同）。
 注意：重签换 Team 后 Keychain 归新组，须在重签包里重新登录网易云/QQ，插件才读得到凭证。
 
-## 波2 验收
+## 波3 验收
+
+1. 注入新版 dylib 重签装好，双指长按打开日志页，版本应为 0.3.0-wave3，顶部有网易云时长同步/QQ时长同步/简易日志三个开关（默认全开）；
+2. 播一首 QQ 歌 ≥10 秒后暂停：简易日志应有 `[qq] 结算入队`、`[qq] 已入账确认 … 待补剩 0`；状态行 QQ 待补 0、最近结果已入账；
+3. 播一首网易云歌暂停：`[ncbl] _pld 已接收` 照常（双开关互不影响）；
+4. 关 QQ 同步再播 QQ 歌暂停：无新 `[qq] 结算入队`；重开后待补（如有）自动补发；
+5. 简易日志关掉看详细：np/state/cred/ui 细节都在；把日志复制发回（不含凭证值）。
+
+## 波2 验收（已完成）
 
 1. 注入新版 dylib 重签装好，任意页面双指长按 0.8s 打开日志页，版本应为 0.2.0-wave2；
 2. 播一首网易云歌 ≥10 秒后暂停：日志依次 `[state] 切歌 … 平台=netease`、`[ncbl] _plv 已接收`、`[np] 暂停`、`[ncbl] 结算入队`、`[ncbl] _pld 已接收 … 待补剩 0`；
