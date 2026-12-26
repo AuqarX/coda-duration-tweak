@@ -9,7 +9,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - name: Compile CodaDurationTweak.dylib (arm64)
@@ -21,7 +21,7 @@ jobs:
             -fobjc-arc -O2 -Wall \
             -install_name @executable_path/Frameworks/CodaDurationTweak.dylib \
             -framework Foundation -framework UIKit \
-            -framework MediaPlayer -framework Security \
+            -framework MediaPlayer -framework Security -lcompression \
             -o CodaDurationTweak.dylib \
             src/CodaDurationTweak.m
           file CodaDurationTweak.dylib
