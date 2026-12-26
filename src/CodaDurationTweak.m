@@ -1,4 +1,7 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水三平台时长同步 + 同步开关 + 简易日志
+// 0.4.8：设置胶囊检测放宽（真机 score=3 只有设置标题命中、完成与特有
+//        文本全空：标题/完成/特有文本任一强锚点 + presented 即判定），
+//        [ui] 进简易日志，watcher 启动即扫，无完成锚点时胶囊纵坐标按标题行推算
 // 0.4.7：汽水总时长没涨修复——applog 改官方 Slardar batch envelope
 //        （{ev_type:batch,list:[...]}，旧带身份 {caller,user,header,events}
 //        非官方形态）；另补真正计时长通道：结算段 played_media 回传
@@ -24,7 +27,7 @@
 //      SodaM play_report.rs 自己实现）+ 最近播放写入；汽水按周结算，
 //      applog 实时发、服务端聚合，官方是否计入以周结算对数为准；
 //   7. 日志页三开关（网易云/QQ/汽水时长同步，默认开，关则不结算不上报、待补保留）
-//      与简易日志模式（默认简易，只显 boot/同步/上报结果/待补）。
+//      与简易日志模式（默认简易，只显 boot/同步/上报结果/待补/ui 入口检测）。
 //
 // 设计依据（Coda 0.1.7 源码核查 + 波1 真机日志）：
 //   - PlayerService 纯 Swift 无 @objc，不直 hook；
@@ -51,7 +54,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.4.7";
+static NSString *const CDTVersion = @"0.4.8";
 
 // ---------------------------------------------------------------- 日志
 
@@ -2890,7 +2893,7 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 
 @implementation CDTLogViewController
 
-// 简易模式只显 boot/同步开关/上报结果/待补，隐藏 np/state/cred/ui 细节。
+// 简易模式只显 boot/同步开关/上报结果/待补/ui 入口检测，隐藏 np/state/cred 细节。
 - (NSString *)displayedLog {
     NSString *log = [NSString stringWithContentsOfFile:CDTLogPath()
                                               encoding:NSUTF8StringEncoding error:nil] ?: @"（暂无日志）";
@@ -2899,7 +2902,7 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
     for (NSString *line in [log componentsSeparatedByString:@"\n"]) {
         if ([line containsString:@"[boot]"] || [line containsString:@"[sync]"]
             || [line containsString:@"[ncbl]"] || [line containsString:@"[qq]"]
-            || [line containsString:@"[qishui]"]
+            || [line containsString:@"[qishui]"] || [line containsString:@"[ui]"]
             || [line containsString:@"待补"]) {
             [kept addObject:line];
         }
@@ -3400,6 +3403,7 @@ static UIView *CDTMakeCapsuleView(void) {
 @property (nonatomic) CGRect doneFrame;      // 「完成」按钮，CGRectNull 为未找到
 @property (nonatomic) CGRect titleFrame;     // 「设置」标题
 @property (nonatomic, strong) NSMutableSet<NSString *> *hits;
+@property (nonatomic, strong) NSMutableSet<NSString *> *strongHits; // 设置特有文本（强锚点）
 @end
 @implementation CDTSettingsScan
 - (instancetype)init {
@@ -3408,6 +3412,7 @@ static UIView *CDTMakeCapsuleView(void) {
         _doneFrame = CGRectNull;
         _titleFrame = CGRectNull;
         _hits = [NSMutableSet set];
+        _strongHits = [NSMutableSet set];
     }
     return self;
 }
@@ -3428,8 +3433,18 @@ static void CDTScanNoteText(CDTSettingsScan *scan, NSString *text, CGRect window
         keywords = @[@"账号管理", @"登录账号", @"导出登录数据到剪贴板", @"自定义源管理",
                      @"插件", @"存储空间", @"AutoMix", @"通用"];
     });
+    // 「插件」「通用」太泛只记 hits；其余为设置页特有文本，单独记强锚点。
+    static NSSet<NSString *> *strongKeywords = nil;
+    static dispatch_once_t strongOnce;
+    dispatch_once(&strongOnce, ^{
+        strongKeywords = [NSSet setWithArray:@[@"账号管理", @"登录账号",
+            @"导出登录数据到剪贴板", @"自定义源管理", @"存储空间", @"AutoMix"]];
+    });
     for (NSString *keyword in keywords) {
-        if ([text containsString:keyword]) [scan.hits addObject:keyword];
+        if ([text containsString:keyword]) {
+            [scan.hits addObject:keyword];
+            if ([strongKeywords containsObject:keyword]) [scan.strongHits addObject:keyword];
+        }
     }
 }
 
@@ -3520,20 +3535,32 @@ static void CDTSettingsWatcherTick(void) {
     if (!CGRectIsNull(scan.doneFrame)) score += 3;
     if (!CGRectIsNull(scan.titleFrame)) score += 3;
     score += MIN((NSInteger)scan.hits.count, 3);
-    BOOL detected = isPresented && score >= 5;
+    // 0.4.8 放宽（真机实证：candidate=PresentationHostingController
+    // presented=1 score=3 views=121 a11y=0，只有设置标题命中
+    // {20,140.7,62.7,39.7}，完成与特有文本全空，旧阈值 5 没过）：
+    // 设置标题 / 完成按钮 / 设置特有文本任一强锚点 + presented 即判定
+    // （等价 score>=3 且锚点为强锚点）。sheet 形态只记日志不作门槛，
+    // modalPresentationStyle 真机值未知，不能拿它挡。
+    BOOL sheetLike = isPresented && candidate.view.window != nil &&
+        candidate.modalPresentationStyle != UIModalPresentationFullScreen;
+    BOOL strongAnchor = !CGRectIsNull(scan.doneFrame) ||
+        !CGRectIsNull(scan.titleFrame) || scan.strongHits.count > 0;
+    BOOL detected = isPresented && strongAnchor;
 
-    NSString *signature = [NSString stringWithFormat:@"%@|%ld|%@|%@",
-        NSStringFromClass([candidate class]), (long)score,
+    NSString *signature = [NSString stringWithFormat:@"%@|%d|%ld|%@|%@|%@",
+        NSStringFromClass([candidate class]), sheetLike, (long)score,
         NSStringFromCGRect(scan.doneFrame),
-        [[scan.hits allObjects] sortedArrayUsingSelector:@selector(compare:)]];
+        [[scan.hits allObjects] sortedArrayUsingSelector:@selector(compare:)],
+        [[scan.strongHits allObjects] sortedArrayUsingSelector:@selector(compare:)]];
     if (![signature isEqualToString:CDTLastDetectSignature]) {
         CDTLastDetectSignature = signature;
-        CDTLog(@"[ui] 设置页检测 candidate=%@ presented=%d score=%ld views=%ld a11y=%ld "
-               @"完成=%@ 设置标题=%@ 命中=%@ -> %@",
-               NSStringFromClass([candidate class]), isPresented, (long)score,
+        CDTLog(@"[ui] 设置页检测 candidate=%@ presented=%d sheet=%d score=%ld views=%ld a11y=%ld "
+               @"完成=%@ 设置标题=%@ 命中=%@ 强命中=%@ -> %@",
+               NSStringFromClass([candidate class]), isPresented, sheetLike, (long)score,
                (long)scan.viewCount, (long)scan.a11yCount,
                NSStringFromCGRect(scan.doneFrame), NSStringFromCGRect(scan.titleFrame),
                [[scan.hits allObjects] sortedArrayUsingSelector:@selector(compare:)],
+               [[scan.strongHits allObjects] sortedArrayUsingSelector:@selector(compare:)],
                detected ? @"是设置页" : @"非设置页");
     }
 
@@ -3558,7 +3585,10 @@ static void CDTSettingsWatcherTick(void) {
     }
     [hostView bringSubviewToFront:CDTCapsuleView];
 
-    // 定位：与「完成」同行（中心对齐），左对齐安全区 +16；无「完成」锚点时贴顶 +12。
+    // 定位：与「完成」同行（中心对齐），左对齐安全区 +16。真机「完成」
+    // 未命中，无完成锚点时按标题行推算完成行：胶囊底边在标题顶上方 10
+    // （标题 frame {20,140.7,62.7,39.7} 时胶囊 y≈92.7，与截图完成行同高）；
+    // 标题也没有才贴顶 +12。
     CGFloat width = CDTCapsuleView.frame.size.width;
     CGFloat height = 38;
     CGFloat x = hostView.safeAreaInsets.left + 16;
@@ -3567,6 +3597,9 @@ static void CDTSettingsWatcherTick(void) {
         CGRect doneInHost = [hostView.window convertRect:scan.doneFrame toView:hostView];
         y = CGRectGetMidY(doneInHost) - height / 2;
         height = MAX(36, MIN(44, doneInHost.size.height));
+    } else if (!CGRectIsNull(scan.titleFrame) && hostView.window) {
+        CGRect titleInHost = [hostView.window convertRect:scan.titleFrame toView:hostView];
+        y = MAX(hostView.safeAreaInsets.top + 4, titleInHost.origin.y - height - 10);
     }
     // 让位：与已有左上元素重叠则排其右侧，右侧放不下（会撞「完成」）排其下方。
     CGRect proposed = CGRectMake(x, y, width, height);
@@ -3606,6 +3639,7 @@ static void CDTStartSettingsWatcher(void) {
         }];
         [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
         CDTLog(@"[ui] 设置页胶囊 watcher 已启动");
+        CDTSettingsWatcherTick(); // 启动即扫一次，不等首个 0.6s tick
     });
 }
 
