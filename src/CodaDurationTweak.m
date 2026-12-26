@@ -1,4 +1,5 @@
 // CodaDurationTweak — 波3：NCBL + QQ 双平台时长上报 + 同步开关 + 简易日志
+// 0.3.2-probe：汽水凭证定位探针（只记名不记值，[probe] 进简易日志）
 //
 // 目标：给 Coda 注入后实现 Cyanic 同款网易云 NCBL + QQ 听歌时长上报（一期同平台双报）。
 //   1. swizzle -[MPNowPlayingInfoCenter setNowPlayingInfo:] 拿切歌/播放/暂停边沿；
@@ -37,7 +38,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.3.1-wave3";
+static NSString *const CDTVersion = @"0.3.2-probe";
 
 // ---------------------------------------------------------------- 日志
 
@@ -438,6 +439,9 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (NSString *)dailyDateKey;
 - (void)pollStateFile;
 - (void)nowPlayingInfoChanged:(NSDictionary *)info;
+- (void)runProbe:(NSString *)reason;
+- (void)probeKeychainAccounts;
+- (void)probeApplicationSupport;
 @end
 
 @implementation CDTObserver
@@ -592,6 +596,42 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
     NSString *qqMid = [platform isEqualToString:@"qq"] ? [self stringValue:handle] : nil;
     long long qqSongID = [[self stringValue:pluginData[@"qqSongId"]] longLongValue];
 
+    // 汽水探针：字段名清单（只名不值），每种结构签名只记一次。
+    if ([platform isEqualToString:@"qishui"]) {
+        static NSMutableSet<NSString *> *qishuiSignatures;
+        static dispatch_once_t qishuiOnce;
+        dispatch_once(&qishuiOnce, ^{ qishuiSignatures = [NSMutableSet set]; });
+        NSMutableArray<NSString *> *nested = [NSMutableArray array];
+        for (NSString *key in [platformSong.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            id value = platformSong[key];
+            if ([value isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *dict = (NSDictionary *)value;
+                [nested addObject:[NSString stringWithFormat:@"%@.{%@}", key,
+                    [[dict.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]]];
+            }
+        }
+        for (NSString *key in [pluginData.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            id value = pluginData[key];
+            if ([value isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *dict = (NSDictionary *)value;
+                [nested addObject:[NSString stringWithFormat:@"pluginData.%@.{%@}", key,
+                    [[dict.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]]];
+            }
+        }
+        NSString *signature = [NSString stringWithFormat:@"%@|%@|%@",
+            [[platformSong.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","],
+            [[pluginData.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","],
+            [nested componentsJoinedByString:@";"]];
+        if (![qishuiSignatures containsObject:signature]) {
+            [qishuiSignatures addObject:signature];
+            CDTLog(@"[probe] 汽水歌字段 track={%@} platformSong={%@} pluginData={%@} 嵌套=%@",
+                   [[track.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","],
+                   [[platformSong.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","],
+                   pluginData ? [[pluginData.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","] : @"（无）",
+                   nested.count ? [nested componentsJoinedByString:@" "] : @"（无）");
+        }
+    }
+
     BOOL changed = ![identity isEqualToString:self.identityKey];
     if (changed && self.identityKey) {
         // 切歌先结算上一曲（实际收听接近全长按 playend，否则 interrupt；
@@ -624,6 +664,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
                name, self.artistName, platform, identity,
                self.duration, self.stateProgress, (long)fee,
                qqMediaMid ? @"有" : @"无");
+        if ([platform isEqualToString:@"qishui"]) [self runProbe:@"播到汽水歌"];
         [self maybeReportStart];
     } else if (self.duration > 0 && self.accumulatedSeconds >= self.duration - 2
                && self.stateProgress < self.duration / 2) {
@@ -710,6 +751,106 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
         CDTLog(@"[cred] %@", line);
     }
     self.credentialSummary = summary;
+}
+
+
+#pragma mark - 汽水探针（只记名不记值）
+
+// 节流：boot/回前台/播到汽水歌都会触发，30 秒内只跑一次，
+// 保证登录汽水后不用重启也能扫到新落的凭证位置。
+- (void)runProbe:(NSString *)reason {
+    static NSDate *lastRun;
+    NSDate *now = [NSDate date];
+    if (lastRun && [now timeIntervalSinceDate:lastRun] < 30) return;
+    lastRun = now;
+    CDTLog(@"[probe] 开始（%@）", reason);
+    [self probeKeychainAccounts];
+    [self probeApplicationSupport];
+    CDTLog(@"[probe] 结束");
+}
+
+// 枚举本进程可读的全部 Keychain 条目：只取 service/account/accessGroup 名，
+// 不取 data。汽水凭证若不在 music-accounts，会在这里露头。
+- (void)probeKeychainAccounts {
+    NSArray *classes = @[(__bridge id)kSecClassGenericPassword,
+                         (__bridge id)kSecClassInternetPassword];
+    for (id secClass in classes) {
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: secClass,
+            (__bridge id)kSecReturnAttributes: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
+        };
+        CFTypeRef result = NULL;
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        if (status != errSecSuccess || !result) {
+            CDTLog(@"[probe] Keychain %@ 枚举失败 status=%d",
+                   [secClass isEqual:(__bridge id)kSecClassGenericPassword] ? @"generic" : @"internet",
+                   (int)status);
+            continue;
+        }
+        NSArray *items = (__bridge_transfer NSArray *)result;
+        NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *byService = [NSMutableDictionary dictionary];
+        for (id entry in items) {
+            if (![entry isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *item = (NSDictionary *)entry;
+            NSString *service = [self stringValue:item[(__bridge id)kSecAttrService]]
+                ?: [self stringValue:item[(__bridge id)kSecAttrServer]] ?: @"（无service）";
+            NSString *account = [self stringValue:item[(__bridge id)kSecAttrAccount]] ?: @"（无account）";
+            NSMutableSet<NSString *> *accounts = byService[service];
+            if (!accounts) { accounts = [NSMutableSet set]; byService[service] = accounts; }
+            [accounts addObject:account];
+        }
+        CDTLog(@"[probe] Keychain %@ 共 %lu 条、%lu 个 service",
+               [secClass isEqual:(__bridge id)kSecClassGenericPassword] ? @"generic" : @"internet",
+               (unsigned long)items.count, (unsigned long)byService.count);
+        for (NSString *service in [byService.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            NSArray<NSString *> *accounts = [[byService[service] allObjects]
+                sortedArrayUsingSelector:@selector(compare:)];
+            CDTLog(@"[probe] Keychain service=%@ account %lu 个：%@",
+                   service, (unsigned long)accounts.count,
+                   [accounts componentsJoinedByString:@", "]);
+        }
+    }
+}
+
+// Application Support 三层内目录/文件名清单（只名，目录带 / 后缀），
+// 按父目录分行、封顶 600 条。插件登录态常落在这里的文件里。
+- (void)probeApplicationSupport {
+    NSString *support = NSSearchPathForDirectoriesInDomains(
+        NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    if (!support) { CDTLog(@"[probe] Application Support 路径取不到"); return; }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    __block NSUInteger total = 0;
+    __block void (^walk)(NSString *, NSString *, NSInteger) = nil;
+    walk = ^(NSString *dir, NSString *rel, NSInteger depth) {
+        if (depth > 3 || total >= 600) return;
+        NSArray<NSString *> *names = [[fm contentsOfDirectoryAtPath:dir error:nil]
+            sortedArrayUsingSelector:@selector(compare:)];
+        if (!names.count) return;
+        NSMutableArray<NSString *> *shown = [NSMutableArray array];
+        for (NSString *name in names) {
+            BOOL isDir = NO;
+            [fm fileExistsAtPath:[dir stringByAppendingPathComponent:name] isDirectory:&isDir];
+            [shown addObject:isDir ? [name stringByAppendingString:@"/"] : name];
+            total++;
+            if (total >= 600) break;
+        }
+        [lines addObject:[NSString stringWithFormat:@"%@：%@",
+            rel.length ? rel : @"(根)", [shown componentsJoinedByString:@", "]]];
+        for (NSString *name in names) {
+            if (total >= 600) break;
+            NSString *path = [dir stringByAppendingPathComponent:name];
+            BOOL isDir = NO;
+            if ([fm fileExistsAtPath:path isDirectory:&isDir] && isDir) {
+                walk(path, rel.length ? [rel stringByAppendingPathComponent:name] : name, depth + 1);
+            }
+        }
+    };
+    walk(support, @"", 1);
+    CDTLog(@"[probe] Application Support 清单共 %lu 条%@",
+           (unsigned long)total, total >= 600 ? @"（已封顶截断）" : @"");
+    for (NSString *line in lines) CDTLog(@"[probe] 文件 %@", line);
 }
 
 #pragma mark - 凭证现读（值只进请求，绝不进日志）
@@ -2166,6 +2307,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
            CDTVersion, NSBundle.mainBundle.bundleIdentifier ?: @"?",
            NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?");
     [self enumerateCredentials]; // 只 boot 枚举一次（波1 回前台全量枚举刷屏）
+    [self runProbe:@"boot"];
     CDTLog(@"[sync] 网易云时长同步%@，QQ时长同步%@，简易日志%@",
            CDTNetEaseSyncEnabled() ? @"开" : @"关",
            CDTQQSyncEnabled() ? @"开" : @"关",
@@ -2181,6 +2323,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
                     usingBlock:^(NSNotification *note) {
+                        [[CDTObserver shared] runProbe:@"回前台"];
                         [[CDTObserver shared] pollStateFile];
                         [[CDTObserver shared] flushPendingSegments];
                         [[CDTObserver shared] flushQQPendingSegments];
@@ -2228,7 +2371,7 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 
 @implementation CDTLogViewController
 
-// 简易模式只显 boot/同步开关/上报结果/待补，隐藏 np/state/cred/ui 细节。
+// 简易模式只显 boot/同步开关/上报结果/待补/探针，隐藏 np/state/cred/ui 细节。
 - (NSString *)displayedLog {
     NSString *log = [NSString stringWithContentsOfFile:CDTLogPath()
                                               encoding:NSUTF8StringEncoding error:nil] ?: @"（暂无日志）";
@@ -2237,6 +2380,7 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
     for (NSString *line in [log componentsSeparatedByString:@"\n"]) {
         if ([line containsString:@"[boot]"] || [line containsString:@"[sync]"]
             || [line containsString:@"[ncbl]"] || [line containsString:@"[qq]"]
+            || [line containsString:@"[probe]"]
             || [line containsString:@"待补"]) {
             [kept addObject:line];
         }
