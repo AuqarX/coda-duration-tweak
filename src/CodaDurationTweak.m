@@ -5,7 +5,8 @@
 //   1. swizzle -[MPNowPlayingInfoCenter setNowPlayingInfo:] 拿切歌/播放/暂停边沿；
 //   2. 监听 Application Support/Coda/player-state.json 拿准确歌曲 id/平台/进度；
 //   3. 读 Keychain music.savedAccounts.v1，只枚举 provider 与凭证 key 名写日志，绝不记录凭证值；
-//   4. 设置页贴按钮看状态/日志。
+//   4. keyWindow 右下悬浮按钮看状态/日志（设置页为 SwiftUI hosting controller，
+//      类名/标题判断不可靠，改贴 window）。
 //
 // 设计依据（Coda 0.1.7 源码核查）：
 //   - PlayerService 纯 Swift 无 @objc，不直 hook；
@@ -346,7 +347,7 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 }
 @end
 
-// ---------------------------------------------------------------- 设置页入口
+// ---------------------------------------------------------------- 悬浮入口
 
 @interface CDTLogViewController : UIViewController
 @end
@@ -378,9 +379,52 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 - (void)dismiss { [self dismissViewControllerAnimated:YES completion:nil]; }
 @end
 
+static UIWindow *CDTKeyWindow(void) {
+    UIWindow *fallback = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.isKeyWindow) return window;
+            if (!fallback) fallback = window;
+        }
+    }
+    return fallback;
+}
+
+// 按钮 target 用常驻单例，避免贴按钮的 VC 释放后 target 悬空。
+@interface CDTOpenPanelTarget : NSObject
++ (instancetype)shared;
+- (void)openPanel;
+@end
+
+@implementation CDTOpenPanelTarget
++ (instancetype)shared {
+    static CDTOpenPanelTarget *instance;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ instance = [[CDTOpenPanelTarget alloc] init]; });
+    return instance;
+}
+- (void)openPanel {
+    UIViewController *top = CDTKeyWindow().rootViewController;
+    if (!top) {
+        CDTLog(@"[ui] 无 rootViewController，无法打开日志页");
+        return;
+    }
+    while (top.presentedViewController) {
+        top = top.presentedViewController;
+        if ([top isKindOfClass:[UINavigationController class]] &&
+            [((UINavigationController *)top).topViewController isKindOfClass:[CDTLogViewController class]]) {
+            return; // 日志页已在顶层，不重复 present
+        }
+    }
+    CDTLogViewController *panel = [[CDTLogViewController alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:panel];
+    [top presentViewController:nav animated:YES completion:nil];
+}
+@end
+
 @interface UIViewController (CDT)
 - (void)cdt_viewDidAppear:(BOOL)animated;
-- (void)cdt_openPanel;
 @end
 
 @implementation UIViewController (CDT)
@@ -394,29 +438,33 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
         [seenClasses addObject:className];
         CDTLog(@"[vc] %@", className);
     }
-    BOOL isSettings = [className containsString:@"SettingsView"] || [self.title isEqualToString:@"设置"];
-    if (!isSettings || [self.view viewWithTag:CDTButtonTag]) return;
+    // 设置页是 SwiftUI hosting controller，类名/标题判断失效；
+    // 改为 keyWindow 上无 tag 按钮时贴右下悬浮按钮，全局常驻。
+    UIWindow *window = CDTKeyWindow();
+    if (!window) return;
+    UIView *existing = [window viewWithTag:CDTButtonTag];
+    if (existing) {
+        [window bringSubviewToFront:existing];
+        return;
+    }
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     button.tag = CDTButtonTag;
     [button setTitle:@"时长上报" forState:UIControlStateNormal];
+    [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     button.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    button.backgroundColor = [UIColor.systemBlueColor colorWithAlphaComponent:0.15];
+    button.backgroundColor = [UIColor.systemBlueColor colorWithAlphaComponent:0.9];
     button.layer.cornerRadius = 14;
     button.translatesAutoresizingMaskIntoConstraints = NO;
-    [button addTarget:self action:@selector(cdt_openPanel) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:button];
+    [button addTarget:[CDTOpenPanelTarget shared] action:@selector(openPanel)
+     forControlEvents:UIControlEventTouchUpInside];
+    [window addSubview:button];
     [NSLayoutConstraint activateConstraints:@[
-        [button.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
-        [button.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-16],
+        [button.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-100],
+        [button.trailingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.trailingAnchor constant:-16],
         [button.heightAnchor constraintEqualToConstant:28],
         [button.widthAnchor constraintEqualToConstant:76],
     ]];
-    CDTLog(@"[ui] 设置页按钮已贴 %@", className);
-}
-- (void)cdt_openPanel {
-    CDTLogViewController *panel = [[CDTLogViewController alloc] init];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:panel];
-    [self presentViewController:nav animated:YES completion:nil];
+    CDTLog(@"[ui] 悬浮按钮已贴 keyWindow（触发 VC %@）", className);
 }
 @end
 
