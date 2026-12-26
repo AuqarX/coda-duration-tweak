@@ -1,4 +1,5 @@
-// CodaDurationTweak — 网易云 + QQ + 汽水三平台时长同步 + 同步开关 + 简易日志
+// CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.0：新增酷狗音乐时长同步（grade_info 基线+增量，见酷狗段注释）
 // 0.4.8：设置胶囊检测放宽（真机 score=3 只有设置标题命中、完成与特有
 //        文本全空：标题/完成/特有文本任一强锚点 + presented 即判定），
 //        [ui] 进简易日志，watcher 启动即扫，无完成锚点时胶囊纵坐标按标题行推算
@@ -54,7 +55,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.5.1";
+static NSString *const CDTVersion = @"0.6.0";
 
 // ---------------------------------------------------------------- 日志
 
@@ -84,6 +85,7 @@ static BOOL CDTBoolDefault(NSString *key, BOOL fallback) {
 static BOOL CDTNetEaseSyncEnabled(void) { return CDTBoolDefault(@"cdt.neteaseSync", YES); }
 static BOOL CDTQQSyncEnabled(void) { return CDTBoolDefault(@"cdt.qqSync", YES); }
 static BOOL CDTQishuiSyncEnabled(void) { return CDTBoolDefault(@"cdt.qishuiSync", YES); }
+static BOOL CDTKugouSyncEnabled(void) { return CDTBoolDefault(@"cdt.kugouSync", YES); }
 static BOOL CDTSimpleLogEnabled(void) { return CDTBoolDefault(@"cdt.simpleLog", YES); }
 
 static void CDTLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
@@ -439,6 +441,11 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 @property (nonatomic, assign) BOOL qishuiProgressReported; // 本曲首次进度已报
 @property (nonatomic, strong) NSString *lastQishuiResult;
 @property (nonatomic, assign) BOOL flushingQishuiPending;
+// 酷狗身份与上报状态（hash/mixSongID 来自 platformSong 扁平字段或 pluginData）
+@property (nonatomic, strong) NSString *kugouHash;
+@property (nonatomic, strong) NSString *kugouMixSongID;
+@property (nonatomic, strong) NSString *lastKugouResult;
+@property (nonatomic, assign) BOOL flushingKugouPending;
 + (instancetype)shared;
 - (void)start;
 - (NSString *)statusSummary;
@@ -461,6 +468,11 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (NSMutableArray<NSDictionary *> *)qishuiPendingSegments;
 - (NSDictionary *)sendQishuiSegment:(NSDictionary *)segment;
 - (void)enqueueQishuiSegment:(NSDictionary *)segment;
+- (void)settleKugouSegmentFinal:(BOOL)final completed:(BOOL)completed;
+- (void)flushKugouPendingSegments;
+- (NSMutableArray<NSDictionary *> *)kugouPendingSegments;
+- (NSDictionary *)sendKugouSegment:(NSDictionary *)segment;
+- (void)enqueueKugouSegment:(NSDictionary *)segment;
 - (NSDictionary *)qqHTTP:(NSURLRequest *)request;
 - (NSString *)qqPersisted:(NSString *)key generator:(NSString * (^)(void))generator;
 - (NSString *)randomHex:(NSUInteger)byteCount uppercase:(BOOL)uppercase;
@@ -481,7 +493,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 
 - (NSString *)statusSummary {
     return [NSString stringWithFormat:
-        @"版本 %@\n当前歌曲：%@ — %@\n平台：%@（%@）\n时长 %.0fs，状态文件进度 %.0fs\n播放中：%@\n网易云同步：%@，NCBL 待补 %lu 段，最近结果 %@\nQQ 同步：%@，QQ 待补 %lu 段，最近结果 %@\n汽水同步：%@，汽水待补 %lu 段，最近结果 %@\n凭证枚举：\n%@",
+        @"版本 %@\n当前歌曲：%@ — %@\n平台：%@（%@）\n时长 %.0fs，状态文件进度 %.0fs\n播放中：%@\n网易云同步：%@，NCBL 待补 %lu 段，最近结果 %@\nQQ 同步：%@，QQ 待补 %lu 段，最近结果 %@\n汽水同步：%@，汽水待补 %lu 段，最近结果 %@\n酷狗同步：%@，酷狗待补 %lu 段，最近结果 %@\n凭证枚举：\n%@",
         CDTVersion,
         self.trackName ?: @"（无）", self.artistName ?: @"",
         self.platform ?: @"（未知）", self.identityKey ?: @"（无）",
@@ -496,6 +508,9 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
         CDTQishuiSyncEnabled() ? @"开" : @"关",
         (unsigned long)[self qishuiPendingSegments].count,
         self.lastQishuiResult ?: @"（暂无）",
+        CDTKugouSyncEnabled() ? @"开" : @"关",
+        (unsigned long)[self kugouPendingSegments].count,
+        self.lastKugouResult ?: @"（暂无）",
         self.credentialSummary.count ? [self.credentialSummary componentsJoinedByString:@"\n"] : @"（未枚举到）"];
 }
 
@@ -639,6 +654,11 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
                 ?: [self stringValue:pluginData[@"qqMid"]]
                 ?: [self stringValue:pluginData[@"songmid"]]
                 ?: [self stringValue:pluginData[@"_id"]];
+        } else if ([platform isEqualToString:@"kugou"]) {
+            handle = [self stringValue:platformSong[@"kugouHash"]]
+                ?: [self stringValue:pluginData[@"kugouHash"]]
+                ?: [self stringValue:pluginData[@"hash"]]
+                ?: [self stringValue:pluginData[@"_id"]];
         } else if ([platform isEqualToString:@"netease"]) {
             NSNumber *pid = [platformSong[@"id"] isKindOfClass:[NSNumber class]] ? platformSong[@"id"] : nil;
             NSNumber *tid = [track[@"id"] isKindOfClass:[NSNumber class]] ? track[@"id"] : nil;
@@ -664,6 +684,11 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
         ?: [self stringValue:pluginData[@"mediaMid"]];
     NSString *qqMid = [platform isEqualToString:@"qq"] ? [self stringValue:handle] : nil;
     long long qqSongID = [[self stringValue:pluginData[@"qqSongId"]] longLongValue];
+    NSString *kugouHash = [platform isEqualToString:@"kugou"] ? [self stringValue:handle] : nil;
+    NSString *kugouMixSongID = [self stringValue:platformSong[@"kugouMixSongID"]]
+        ?: [self stringValue:pluginData[@"kugouMixSongID"]]
+        ?: [self stringValue:pluginData[@"mixsongid"]]
+        ?: [self stringValue:pluginData[@"mixSongID"]];
 
     BOOL changed = ![identity isEqualToString:self.identityKey];
     if (changed && self.identityKey) {
@@ -688,6 +713,8 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
         self.qishuiTrackID = [platform isEqualToString:@"qishui"]
             ? [self stringValue:handle] : nil;
         self.qishuiProgressReported = NO;
+        self.kugouHash = kugouHash;
+        self.kugouMixSongID = kugouMixSongID;
         self.neteaseTrackID = neteaseTrackID;
         self.neteaseAlbumID = albumID;
         self.trackFee = fee;
@@ -902,6 +929,10 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
     }
     if ([self.platform isEqualToString:@"qishui"]) {
         [self settleQishuiSegmentFinal:final completed:completed];
+        return;
+    }
+    if ([self.platform isEqualToString:@"kugou"]) {
+        [self settleKugouSegmentFinal:final completed:completed];
         return;
     }
     if (!CDTNetEaseSyncEnabled()) { // 关同步：不结算不上报，已入队待补保留
@@ -2823,6 +2854,454 @@ static NSLock *CDTQishuiPendingLock(void) {
     return @{@"outcome": @0, @"reason": @""};
 }
 
+#pragma mark - 酷狗时长同步（grade_info 基线+增量）
+//
+// 核查（2026-12-27）：Coda 内置酷狗平台（legacy 五平台之一），状态文件
+// platformSong.source="kugou"，扁平字段 kugouHash/kugouMixSongID/
+// kugouAlbumAudioId（ProviderModels CodingKeys）；插件供数时 hash 在
+// pluginData（kugouHash/hash/_id）。凭证：savedAccounts provider="kugou"
+// （credentials 带 userid，PlatformSession 注释实证），旧版另有 Keychain
+// account beans.kugou.auth.v2（波1 枚举实证、PluginSDK legacy 声明），
+// 两处都读、只记 key 名。
+// 官方时长通道（KuGouMusicApi user_grade_info.js，lite v2 协议）：
+// POST http://userinfo.user.kugou.com/v2/get_grade_info?dfid=
+// 查询模式 p=RSA({"clienttime":..,"userid":..}) 返回 data.d_sec 服务端
+// 累计基线；上报模式 d_sec=基线+diff_sec、diff_sec=本段秒数，
+// p=RSA({"token":..,"md5":MD5(d_sec+diff_sec+y_type+m_type)})，
+// key=MD5(appid+appkey+clientver+clienttime)，appid=3116、
+// appkey=LnT6xpN3khm36zse0QzvmgTZ3waWdRSA、clientver=10597。
+// RSA 为裸模幂（明文右补零到 128 字节，e=65537，概念版公钥），
+// 输出大写 hex。先查询拿基线再上报增量，基线只认服务端返回值，
+// 不本地编累计；查询失败整段留待补。CSCC 播放事件（user_listen_report）
+// 需 mixsongid 且只记播放历史，时长入账靠 grade 同步，本版不发 CSCC。
+// 「已同步」= grade 接口 status=1/error_code=0，官方总时长对数待真机。
+
+// 1024 位裸 RSA：32 个 32 位 limb 小端，模乘长除取余（同 NCBL 256 位手法放大）。
+typedef struct { uint32_t limbs[32]; } CDTKugouBig;
+
+static CDTKugouBig CDTKugouBigFromBE(const uint8_t *bytes) {
+    CDTKugouBig value = {{0}};
+    for (int i = 0; i < 128; i++)
+        value.limbs[i / 4] |= (uint32_t)bytes[127 - i] << ((i % 4) * 8);
+    return value;
+}
+
+static CDTKugouBig CDTKugouBigReduce(const uint32_t value[64], CDTKugouBig modulus) {
+    uint32_t remainder[33] = {0};
+    uint32_t modulusLimbs[33] = {0};
+    memcpy(modulusLimbs, modulus.limbs, sizeof(modulus.limbs));
+    for (int bit = 2047; bit >= 0; bit--) {
+        uint32_t carry = 0;
+        for (int i = 0; i < 33; i++) {
+            uint32_t next = remainder[i] >> 31;
+            remainder[i] = (remainder[i] << 1) | carry;
+            carry = next;
+        }
+        if ((value[bit / 32] >> (bit % 32)) & 1) remainder[0] |= 1;
+        BOOL less = NO;
+        for (int i = 32; i >= 0; i--) {
+            if (remainder[i] != modulusLimbs[i]) { less = remainder[i] < modulusLimbs[i]; break; }
+        }
+        if (!less) {
+            int64_t borrow = 0;
+            for (int i = 0; i < 33; i++) {
+                int64_t diff = (int64_t)remainder[i] - (int64_t)modulusLimbs[i] - borrow;
+                if (diff < 0) { remainder[i] = (uint32_t)(diff + 0x100000000LL); borrow = 1; }
+                else { remainder[i] = (uint32_t)diff; borrow = 0; }
+            }
+        }
+    }
+    CDTKugouBig result;
+    memcpy(result.limbs, remainder, sizeof(result.limbs));
+    return result;
+}
+
+static CDTKugouBig CDTKugouBigMulMod(CDTKugouBig a, CDTKugouBig b, CDTKugouBig modulus) {
+    uint32_t product[64] = {0};
+    for (int i = 0; i < 32; i++) {
+        uint64_t carry = 0;
+        for (int j = 0; j < 32; j++) {
+            uint64_t sum = (uint64_t)product[i + j]
+                + (uint64_t)a.limbs[i] * (uint64_t)b.limbs[j] + carry;
+            product[i + j] = (uint32_t)(sum & 0xFFFFFFFF);
+            carry = sum >> 32;
+        }
+        product[i + 32] = (uint32_t)carry;
+    }
+    return CDTKugouBigReduce(product, modulus);
+}
+
+// 明文右补零到 128 字节裸模幂，输出大写 hex（对照 cryptoRSAEncrypt）。
+- (NSString *)kugouRSAEncryptHex:(NSString *)plain {
+    static const uint8_t modulusBytes[128] = {
+        0xC4,0x0A,0x2D,0x0D,0xA7,0x65,0x11,0xF3,0xBB,0x1C,0xC2,0xBB,0xD3,0xAF,0xBD,0x8B,
+        0xEA,0x83,0xB4,0xD6,0xB0,0x5B,0x6C,0x13,0xEB,0x89,0x20,0xC5,0x3F,0x1A,0xF7,0x67,
+        0x9B,0x32,0xBA,0x0D,0x0E,0xDB,0x84,0x32,0x40,0xEF,0x1B,0x83,0x6E,0xFE,0xD3,0xEE,
+        0x24,0x07,0x34,0xC1,0x4C,0x13,0x99,0xFD,0x65,0x94,0xD1,0x6A,0xF2,0x2F,0x52,0x52,
+        0x5D,0x14,0xD7,0x2E,0x01,0x55,0xC6,0xDC,0xC8,0x63,0x8D,0x4F,0x7B,0xB9,0x4F,0x3A,
+        0x0B,0x1F,0x4C,0x29,0xF9,0x91,0x97,0x2F,0x2A,0x16,0x0A,0x25,0xEB,0x0A,0x9E,0x72,
+        0x43,0x36,0xBE,0x7F,0x69,0xBB,0xD3,0x19,0xFF,0xAB,0x1C,0x6D,0xD8,0x47,0x0B,0x02,
+        0x1D,0xC4,0x34,0xF3,0xFA,0xBA,0x89,0xF4,0xA2,0xA0,0x1B,0x33,0xBD,0xBD,0xD0,0x8B,
+    };
+    NSData *plainData = [plain dataUsingEncoding:NSUTF8StringEncoding];
+    if (plainData.length > 128) return nil;
+    NSMutableData *padded = [NSMutableData dataWithLength:128];
+    memcpy(padded.mutableBytes, plainData.bytes, plainData.length);
+    CDTKugouBig modulus = CDTKugouBigFromBE(modulusBytes);
+    uint32_t wide[64] = {0};
+    CDTKugouBig baseRaw = CDTKugouBigFromBE(padded.bytes);
+    memcpy(wide, baseRaw.limbs, sizeof(baseRaw.limbs));
+    CDTKugouBig base = CDTKugouBigReduce(wide, modulus);
+    CDTKugouBig result = {{1}};
+    uint32_t exponent = 65537;
+    while (exponent > 0) {
+        if (exponent & 1) result = CDTKugouBigMulMod(result, base, modulus);
+        exponent >>= 1;
+        if (exponent > 0) base = CDTKugouBigMulMod(base, base, modulus);
+    }
+    NSMutableString *hex = [NSMutableString stringWithCapacity:256];
+    for (int i = 127; i >= 0; i--)
+        [hex appendFormat:@"%02X", (uint8_t)((result.limbs[i / 4] >> ((i % 4) * 8)) & 0xFF)];
+    return hex;
+}
+
+- (NSString *)kugouMD5Hex:(NSString *)value {
+    NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_MD5_DIGEST_LENGTH];
+    CC_MD5(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:32];
+    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+
+// 酷狗凭证双来源：savedAccounts provider=kugou 优先，缺 token/userid 时
+// 读旧 Keychain account beans.kugou.auth.v2（JSON 字典或嵌套 credentials）。
+- (NSDictionary<NSString *, NSString *> *)kugouCredentials {
+    NSDictionary<NSString *, NSString *> *saved = [self credentialsForProvider:@"kugou"];
+    if (saved[@"token"].length && saved[@"userid"].length) return saved;
+    NSDictionary *query = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: [self keychainService],
+        (__bridge id)kSecAttrAccount: @"beans.kugou.auth.v2",
+        (__bridge id)kSecReturnData: @YES,
+        (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+    };
+    CFTypeRef result = NULL;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+    if (status != errSecSuccess || !result) return saved;
+    NSData *data = (__bridge_transfer NSData *)result;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![parsed isKindOfClass:[NSDictionary class]]) return saved;
+    NSDictionary *dict = (NSDictionary *)parsed;
+    NSDictionary *nested = [dict[@"credentials"] isKindOfClass:[NSDictionary class]]
+        ? dict[@"credentials"] : dict;
+    NSMutableDictionary<NSString *, NSString *> *strings = [NSMutableDictionary dictionary];
+    for (id key in nested) {
+        NSString *value = [self stringValue:nested[key]];
+        if ([key isKindOfClass:[NSString class]] && value) strings[key] = value;
+    }
+    static dispatch_once_t kugouCredOnce;
+    dispatch_once(&kugouCredOnce, ^{
+        CDTLog(@"[kugou] 旧凭证 beans.kugou.auth.v2 key 名 [%@]",
+               [[strings.allKeys sortedArrayUsingSelector:@selector(compare:)]
+                   componentsJoinedByString:@", "]);
+    });
+    return strings.count ? strings : saved;
+}
+
+- (NSString *)kugouPendingPath {
+    return [CDTLogDirectory() stringByAppendingPathComponent:@"pending-kugou.json"];
+}
+
+- (NSMutableArray<NSDictionary *> *)kugouPendingSegments {
+    NSData *data = [NSData dataWithContentsOfFile:[self kugouPendingPath]];
+    if (!data.length) return [NSMutableArray array];
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![parsed isKindOfClass:[NSArray class]]) return [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *segments = [NSMutableArray array];
+    for (id entry in (NSArray *)parsed) {
+        if ([entry isKindOfClass:[NSDictionary class]]) [segments addObject:entry];
+    }
+    return segments;
+}
+
+- (void)saveKugouPendingSegments:(NSArray<NSDictionary *> *)segments {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:segments options:0 error:nil];
+    [data writeToFile:[self kugouPendingPath] atomically:YES];
+}
+
+static NSLock *CDTKugouPendingLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
+    return lock;
+}
+
+- (void)enqueueKugouSegment:(NSDictionary *)segment {
+    NSMutableDictionary *pending = [segment mutableCopy];
+    pending[@"id"] = NSUUID.UUID.UUIDString;
+    pending[@"queuedAt"] = @((long long)NSDate.date.timeIntervalSince1970);
+    pending[@"attemptCount"] = @0;
+    pending[@"nextAttemptAt"] = @0;
+    pending[@"attempted"] = @NO;
+    [CDTKugouPendingLock() lock];
+    NSMutableArray<NSDictionary *> *segments = [self kugouPendingSegments];
+    [segments addObject:pending];
+    if (segments.count > 100)
+        [segments removeObjectsInRange:NSMakeRange(0, segments.count - 100)];
+    [self saveKugouPendingSegments:segments];
+    [CDTKugouPendingLock() unlock];
+}
+
+- (NSInteger)kugouDailyReportedSeconds {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (![[defaults stringForKey:@"cdt.kugouDailyDate"] isEqualToString:[self dailyDateKey]]) return 0;
+    return [defaults integerForKey:@"cdt.kugouDailySeconds"];
+}
+
+- (void)addKugouDailyReportedSeconds:(NSInteger)seconds {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:[self dailyDateKey] forKey:@"cdt.kugouDailyDate"];
+    [defaults setInteger:[self kugouDailyReportedSeconds] + seconds
+                  forKey:@"cdt.kugouDailySeconds"];
+}
+
+// 段会计同汽水口径：暂停/切歌结算增量、误触 <5s 不报、曲长封顶、每日 24h 上限。
+- (void)settleKugouSegmentFinal:(BOOL)final completed:(BOOL)completed {
+    if (!CDTKugouSyncEnabled()) {
+        if (final) self.sessionClosed = YES;
+        return;
+    }
+    NSString *trackKey = self.kugouHash.length ? self.kugouHash : self.kugouMixSongID;
+    if (!trackKey.length) {
+        CDTLog(@"[kugou] 无 hash/mixSongID，跳过结算（身份字段待真机日志核）");
+        if (final) self.sessionClosed = YES;
+        return;
+    }
+    NSInteger cap = self.duration > 0 ? (NSInteger)llround(self.duration) : NSIntegerMax;
+    NSInteger cappedPlayed = MIN((NSInteger)self.accumulatedSeconds, cap);
+    NSInteger segment = cappedPlayed - self.reportedSeconds;
+    NSInteger minimum = completed ? 1 : 5;
+    if (segment < minimum || cappedPlayed >= 3 * 3600) {
+        if (final) self.sessionClosed = YES;
+        return;
+    }
+    NSInteger allowance = 24 * 3600 - [self kugouDailyReportedSeconds];
+    if (allowance <= 0) {
+        CDTLog(@"[kugou] 今日上报已达 24 小时上限，跳过本段 trackKey=%@ segment=%ld",
+               trackKey, (long)segment);
+        self.reportedSeconds += segment;
+        if (final) self.sessionClosed = YES;
+        return;
+    }
+    NSInteger reportSegment = MIN(segment, allowance);
+    [self enqueueKugouSegment:@{
+        @"trackKey": trackKey,
+        @"hash": self.kugouHash ?: @"",
+        @"mixSongID": self.kugouMixSongID ?: @"",
+        @"seconds": @(reportSegment),
+        @"duration": @(MAX(0, (NSInteger)llround(self.duration))),
+    }];
+    CDTLog(@"[kugou] 结算入队 trackKey=%@ 本段=%lds 此前已报=%lds 曲长=%.0fs %@ 待补 %lu 段",
+           trackKey, (long)reportSegment, (long)self.reportedSeconds,
+           self.duration, completed ? @"finished" : (final ? @"next" : @"pause"),
+           (unsigned long)[self kugouPendingSegments].count);
+    self.reportedSeconds += segment;
+    if (final) self.sessionClosed = YES;
+    [self flushKugouPendingSegments];
+}
+
+- (void)flushKugouPendingSegments {
+    if (!CDTKugouSyncEnabled()) return;
+    if (self.flushingKugouPending) return;
+    self.flushingKugouPending = YES;
+    static dispatch_queue_t kugouQueue;
+    static dispatch_once_t kugouOnce;
+    dispatch_once(&kugouOnce, ^{
+        kugouQueue = dispatch_queue_create("wow.caicai.coda.durationtweak.kugou",
+                                           DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(kugouQueue, ^{
+        [CDTKugouPendingLock() lock];
+        NSMutableArray<NSDictionary *> *segments = [self kugouPendingSegments];
+        long long now = (long long)NSDate.date.timeIntervalSince1970;
+        NSMutableArray<NSDictionary *> *kept = [NSMutableArray array];
+        for (NSDictionary *segment in segments) {
+            if ([segment[@"attempted"] boolValue]) continue;
+            if (now - [segment[@"queuedAt"] longLongValue] > 7 * 24 * 3600) continue;
+            [kept addObject:segment];
+        }
+        if (kept.count != segments.count) [self saveKugouPendingSegments:kept];
+        [CDTKugouPendingLock() unlock];
+        NSInteger tried = 0;
+        while (tried < 3) {
+            if (!CDTKugouSyncEnabled()) break;
+            [CDTKugouPendingLock() lock];
+            segments = [self kugouPendingSegments];
+            NSInteger index = -1;
+            for (NSInteger i = 0; i < (NSInteger)segments.count; i++) {
+                if (![segments[i][@"attempted"] boolValue]
+                    && [segments[i][@"nextAttemptAt"] longLongValue] <= now) { index = i; break; }
+            }
+            if (index < 0) { [CDTKugouPendingLock() unlock]; break; }
+            NSMutableDictionary *segment = [segments[index] mutableCopy];
+            if (!segment[@"id"]) segment[@"id"] = NSUUID.UUID.UUIDString;
+            segment[@"attempted"] = @YES;
+            segments[index] = segment;
+            [self saveKugouPendingSegments:segments];
+            [CDTKugouPendingLock() unlock];
+            tried++;
+            NSDictionary *result = [self sendKugouSegment:segment];
+            NSInteger outcome = [result[@"outcome"] integerValue];
+            NSString *reason = result[@"reason"] ?: @"";
+            [CDTKugouPendingLock() lock];
+            segments = [self kugouPendingSegments];
+            NSInteger found = -1;
+            for (NSInteger i = 0; i < (NSInteger)segments.count; i++) {
+                NSDictionary *candidate = segments[i];
+                if ([candidate[@"id"] isEqual:segment[@"id"]]) { found = i; break; }
+            }
+            if (outcome == 1) {
+                NSInteger attempts = [segment[@"attemptCount"] integerValue] + 1;
+                NSInteger delay = MIN(60 * (1 << MIN(attempts - 1, 5)), 1800);
+                segment[@"attempted"] = @NO;
+                segment[@"attemptCount"] = @(attempts);
+                segment[@"nextAttemptAt"] = @(now + delay);
+                segment[@"queuedAt"] = @(now);
+                if (found >= 0) segments[found] = segment;
+                [self saveKugouPendingSegments:segments];
+                [CDTKugouPendingLock() unlock];
+                CDTLog(@"[kugou] 发送前失败留队 trackKey=%@ 原因=%@ 待补剩 %lu，%lds 后重试",
+                       segment[@"trackKey"], reason,
+                       (unsigned long)segments.count, (long)delay);
+                self.lastKugouResult = [NSString stringWithFormat:@"待补：%@", reason];
+                break;
+            }
+            if (found >= 0) [segments removeObjectAtIndex:found];
+            [self saveKugouPendingSegments:segments];
+            [CDTKugouPendingLock() unlock];
+            if (outcome == 0) {
+                [self addKugouDailyReportedSeconds:[segment[@"seconds"] integerValue]];
+                [self recordStatsPlatform:@"kugou" seconds:[segment[@"seconds"] integerValue]
+                                 trackKey:segment[@"trackKey"]];
+                CDTLog(@"[kugou] 已同步 seconds=%@ 待补剩 %lu",
+                       segment[@"seconds"], (unsigned long)segments.count);
+                self.lastKugouResult = [NSString stringWithFormat:@"已同步 %@s", segment[@"seconds"]];
+            } else {
+                CDTLog(@"[kugou] 失败丢弃 trackKey=%@ 原因=%@ 待补剩 %lu",
+                       segment[@"trackKey"], reason, (unsigned long)segments.count);
+                self.lastKugouResult = [NSString stringWithFormat:@"失败：%@", reason];
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ self.flushingKugouPending = NO; });
+    });
+}
+
+// grade_info 单次请求（同步跑在酷狗串行队列）：report=NO 查询基线，
+// report=YES 上报 d_sec/diff_sec。返回解析后的 JSON 字典，失败 nil。
+- (NSDictionary *)kugouGradeRequest:(NSDictionary<NSString *, NSString *> *)credentials
+                             report:(BOOL)report
+                               dSec:(long long)dSec
+                            diffSec:(long long)diffSec {
+    NSString *token = credentials[@"token"] ?: @"";
+    long long userid = [credentials[@"userid"] longLongValue];
+    NSString *mid = credentials[@"mid"].length ? credentials[@"mid"]
+        : [self persistedSyntheticValueForKey:@"cdt.kugouMid" generator:^NSString * {
+              return [self randomHex:16 uppercase:NO];
+          }];
+    NSString *uuid = credentials[@"uuid"].length ? credentials[@"uuid"] : @"-";
+    NSString *dfid = credentials[@"dfid"].length ? credentials[@"dfid"] : @"-";
+    long long clienttime = (long long)NSDate.date.timeIntervalSince1970;
+    NSString *key = [self kugouMD5Hex:[NSString stringWithFormat:@"3116LnT6xpN3khm36zse0QzvmgTZ3waWdRSA10597%lld",
+                                       clienttime]];
+    NSMutableDictionary *body = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"mid": mid, @"type": @1, @"uuid": uuid, @"userid": @(userid),
+        @"appid": @"3116", @"clientver": @"10597",
+        @"clienttime": @(clienttime), @"key": key,
+    }];
+    NSString *plain;
+    if (report) {
+        NSString *md5 = [self kugouMD5Hex:[NSString stringWithFormat:@"%lld%lld00", dSec, diffSec]];
+        plain = [NSString stringWithFormat:@"{\"token\":\"%@\",\"md5\":\"%@\"}", token, md5];
+        body[@"d_sec"] = @(dSec);
+        body[@"diff_sec"] = @(diffSec);
+        body[@"y_type"] = @0;
+        body[@"m_type"] = @0;
+    } else {
+        plain = [NSString stringWithFormat:@"{\"clienttime\":%lld,\"userid\":%lld}",
+                 clienttime, userid];
+    }
+    NSString *p = [self kugouRSAEncryptHex:plain];
+    if (!p.length) return nil;
+    body[@"p"] = p;
+    NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    NSString *urlString = [NSString stringWithFormat:
+        @"http://userinfo.user.kugou.com/v2/get_grade_info?dfid=%@",
+        [dfid stringByAddingPercentEncodingWithAllowedCharacters:
+            NSCharacterSet.URLQueryAllowedCharacterSet]];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:urlString]];
+    request.HTTPMethod = @"POST";
+    request.HTTPBody = bodyData;
+    request.timeoutInterval = 15;
+    [request setValue:@"text/plain; charset=ISO-8859-1" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"Android15-1070-10597-201-0-get_user_grade_info-wifi"
+        forHTTPHeaderField:@"User-Agent"];
+    [request setValue:[self randomHex:4 uppercase:NO] forHTTPHeaderField:@"KG-THash"];
+    [request setValue:@"1" forHTTPHeaderField:@"KG-Rec"];
+    [request setValue:@"1" forHTTPHeaderField:@"KG-RC"];
+    __block NSData *responseData = nil;
+    __block NSInteger statusCode = 0;
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            responseData = data;
+            statusCode = [(NSHTTPURLResponse *)response statusCode];
+            dispatch_semaphore_signal(semaphore);
+        }];
+    [task resume];
+    dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+    if (statusCode != 200 || !responseData.length) {
+        CDTLog(@"[kugou] grade %@ HTTP %ld", report ? @"上报" : @"查询", (long)statusCode);
+        return nil;
+    }
+    id parsed = [NSJSONSerialization JSONObjectWithData:responseData options:0 error:nil];
+    return [parsed isKindOfClass:[NSDictionary class]] ? parsed : nil;
+}
+
+// outcome: 0 已同步 / 1 发送前失败留队 / 2 终局丢弃（服务端明确拒绝）。
+- (NSDictionary *)sendKugouSegment:(NSDictionary *)segment {
+    NSDictionary<NSString *, NSString *> *credentials = [self kugouCredentials];
+    if (!credentials[@"token"].length || ![credentials[@"userid"] longLongValue]) {
+        static dispatch_once_t kugouNoCredOnce;
+        dispatch_once(&kugouNoCredOnce, ^{
+            CDTLog(@"[kugou] 无酷狗凭证（savedAccounts/beans.kugou.auth.v2 均无 token+userid），段留待补");
+        });
+        return @{@"outcome": @1, @"reason": @"无酷狗凭证"};
+    }
+    long long diffSec = [segment[@"seconds"] longLongValue];
+    NSDictionary *query = [self kugouGradeRequest:credentials report:NO dSec:0 diffSec:0];
+    NSDictionary *queryData = [query[@"data"] isKindOfClass:[NSDictionary class]] ? query[@"data"] : nil;
+    if (!queryData || ![queryData[@"d_sec"] isKindOfClass:[NSNumber class]]) {
+        CDTLog(@"[kugou] grade 查询无基线 status=%@ error_code=%@",
+               query[@"status"], query[@"error_code"]);
+        return @{@"outcome": @1, @"reason": @"grade 查询失败"};
+    }
+    long long baseline = [queryData[@"d_sec"] longLongValue];
+    NSDictionary *report = [self kugouGradeRequest:credentials report:YES
+                                              dSec:baseline + diffSec diffSec:diffSec];
+    if (!report) return @{@"outcome": @1, @"reason": @"grade 上报未送达"};
+    NSInteger status = [report[@"status"] integerValue];
+    NSInteger errorCode = [report[@"error_code"] integerValue];
+    NSDictionary *reportData = [report[@"data"] isKindOfClass:[NSDictionary class]] ? report[@"data"] : nil;
+    CDTLog(@"[kugou] grade 同步 diff=%llds 基线=%lld 回包 d_sec=%@ status=%ld error_code=%ld",
+           diffSec, baseline, reportData[@"d_sec"], (long)status, (long)errorCode);
+    if (status == 1 && errorCode == 0) return @{@"outcome": @0, @"reason": @""};
+    return @{@"outcome": @2,
+             @"reason": [NSString stringWithFormat:@"grade 拒绝 status=%ld error_code=%ld",
+                         (long)status, (long)errorCode]};
+}
+
 #pragma mark - 启动
 
 - (void)start {
@@ -2830,15 +3309,17 @@ static NSLock *CDTQishuiPendingLock(void) {
            CDTVersion, NSBundle.mainBundle.bundleIdentifier ?: @"?",
            NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?");
     [self enumerateCredentials]; // 只 boot 枚举一次（波1 回前台全量枚举刷屏）
-    CDTLog(@"[sync] 网易云时长同步%@，QQ时长同步%@，汽水时长同步%@，简易日志%@",
+    CDTLog(@"[sync] 网易云时长同步%@，QQ时长同步%@，汽水时长同步%@，酷狗时长同步%@，简易日志%@",
            CDTNetEaseSyncEnabled() ? @"开" : @"关",
            CDTQQSyncEnabled() ? @"开" : @"关",
            CDTQishuiSyncEnabled() ? @"开" : @"关",
+           CDTKugouSyncEnabled() ? @"开" : @"关",
            CDTSimpleLogEnabled() ? @"开" : @"关");
     [self pollStateFile];
     [self flushPendingSegments]; // 上次进程留下的待补段先补发
     [self flushQQPendingSegments];
     [self flushQishuiPendingSegments];
+    [self flushKugouPendingSegments];
     self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
                                                         target:self
                                                       selector:@selector(pollStateFile)
@@ -2851,6 +3332,7 @@ static NSLock *CDTQishuiPendingLock(void) {
                         [[CDTObserver shared] flushPendingSegments];
                         [[CDTObserver shared] flushQQPendingSegments];
                         [[CDTObserver shared] flushQishuiPendingSegments];
+                        [[CDTObserver shared] flushKugouPendingSegments];
                     }];
     [center addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil
                     usingBlock:^(NSNotification *note) { CDTLog(@"[app] 进后台"); }];
@@ -2902,7 +3384,7 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
     for (NSString *line in [log componentsSeparatedByString:@"\n"]) {
         if ([line containsString:@"[boot]"] || [line containsString:@"[sync]"]
             || [line containsString:@"[ncbl]"] || [line containsString:@"[qq]"]
-            || [line containsString:@"[qishui]"] || [line containsString:@"[ui]"]
+            || [line containsString:@"[qishui]"] || [line containsString:@"[kugou]"] || [line containsString:@"[ui]"]
             || [line containsString:@"待补"]) {
             [kept addObject:line];
         }
@@ -2974,6 +3456,7 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 @property (nonatomic, strong) UISwitch *neteaseSwitch;
 @property (nonatomic, strong) UISwitch *qqSwitch;
 @property (nonatomic, strong) UISwitch *qishuiSwitch;
+@property (nonatomic, strong) UISwitch *kugouSwitch;
 @end
 
 @implementation CDTSyncPanelViewController
@@ -3141,6 +3624,7 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
     NSDictionary *netease = [observer statsForPlatform:@"netease"];
     NSDictionary *qq = [observer statsForPlatform:@"qq"];
     NSDictionary *qishui = [observer statsForPlatform:@"qishui"];
+    NSDictionary *kugou = [observer statsForPlatform:@"kugou"];
     UISwitch *toggle = nil;
 
     UILabel *heading = [self label:@"听歌同步"
@@ -3197,6 +3681,15 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
         pending:[observer qishuiPendingSegments].count
         on:CDTQishuiSyncEnabled() action:@selector(qishuiSwitchChanged) toggle:&toggle];
     self.qishuiSwitch = toggle;
+    UIView *kugouCard = [self cardTitle:@"酷狗音乐" symbol:@"music.note"
+        platform:@"kugou"
+        metric1:[self durationText:[kugou[@"seconds"] integerValue]] caption1:@"本机已提交"
+        metric2:[NSString stringWithFormat:@"%@", kugou[@"songs"]] caption2:@"歌曲数"
+        cloud:@"酷狗云端累计听歌：—"
+        desc:@"播放酷狗音乐曲目达到有效时长后，插件会按官方等级时长接口同步实际收听秒数，云端累计以酷狗官方统计为准。"
+        pending:[observer kugouPendingSegments].count
+        on:CDTKugouSyncEnabled() action:@selector(kugouSwitchChanged) toggle:&toggle];
+    self.kugouSwitch = toggle;
 
     UIButton *logButton = [UIButton buttonWithType:UIButtonTypeSystem];
     logButton.backgroundColor = UIColor.secondarySystemBackgroundColor;
@@ -3209,7 +3702,7 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
         forControlEvents:UIControlEventTouchUpInside];
 
     UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:@[
-        header, neteaseCard, qqCard, qishuiCard, logButton]];
+        header, neteaseCard, qqCard, qishuiCard, kugouCard, logButton]];
     content.axis = UILayoutConstraintAxisVertical;
     content.spacing = 12;
     [content setCustomSpacing:16 afterView:header];
@@ -3276,6 +3769,13 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
     [NSUserDefaults.standardUserDefaults setBool:self.qishuiSwitch.on forKey:@"cdt.qishuiSync"];
     CDTLog(@"[sync] 汽水时长同步%@", self.qishuiSwitch.on ? @"开" : @"关");
     if (self.qishuiSwitch.on) [[CDTObserver shared] flushQishuiPendingSegments];
+    [self rebuild];
+}
+
+- (void)kugouSwitchChanged {
+    [NSUserDefaults.standardUserDefaults setBool:self.kugouSwitch.on forKey:@"cdt.kugouSync"];
+    CDTLog(@"[sync] 酷狗时长同步%@", self.kugouSwitch.on ? @"开" : @"关");
+    if (self.kugouSwitch.on) [[CDTObserver shared] flushKugouPendingSegments];
     [self rebuild];
 }
 
