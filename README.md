@@ -15,7 +15,7 @@
 ## 波次
 
 - 波1（已真机验证）：工程骨架 + 状态观察 + 凭证枚举。只观察不上报：日志记切歌/播放/暂停边沿、状态文件身份、凭证 provider 与 key 名（绝不记凭证值）；设置页贴「时长上报」按钮看状态/日志/复制。
-- **波2（当前）**：NCBL 上报（线缆层移植 Cyanic `NeteaseNCBL.swift`：ChaCha20/RSA-256/Zstd raw 帧；段会计同 Cyanic 口径：暂停/切歌结算、interrupt <5s 不报、每日 24h 上限、失败待补队列落盘）；QQ 身份修 pluginData 路径；日志降噪（np 只记边沿、cred 只 boot 枚举）。入口只在设置页左上角。
+- **波2（当前）**：NCBL 上报（线缆层移植 Cyanic `NeteaseNCBL.swift`：ChaCha20/RSA-256/Zstd raw 帧；段会计同 Cyanic 口径：暂停/切歌结算、interrupt <5s 不报、每日 24h 上限、失败待补队列落盘）；QQ 身份修 pluginData 路径；日志降噪（np 只记边沿、cred 只 boot 枚举）。入口为双指长按（0.8s）任意页面打开日志页。
 - 波3：QQ 上报（剥 Cyanic `QQDurationReporter` 子集 + 过期探针 + 待补队列）。
 - 波4：真机对数（两平台今日时长实际增长）与修复。
 
@@ -36,7 +36,7 @@ python3 tools/inject.py Coda.ipa CodaDurationTweak.dylib -o Coda-injected.ipa
 
 ## 波2 验收
 
-1. 注入新版 dylib 重签装好，进设置页左上角点「时长上报」，版本应为 0.2.0-wave2；
+1. 注入新版 dylib 重签装好，任意页面双指长按 0.8s 打开日志页，版本应为 0.2.0-wave2；
 2. 播一首网易云歌 ≥10 秒后暂停：日志依次 `[state] 切歌 … 平台=netease`、`[ncbl] _plv 已接收`、`[np] 暂停`、`[ncbl] 结算入队`、`[ncbl] _pld 已接收 … 待补剩 0`；
 3. 播一首 QQ 歌：`平台=qq id=qq:<mid>`（不再是 qq:0），字段名行能看到 platformSong/pluginData 的 key 清单；
 4. 日志不再每 0.5 秒刷 `[np] 更新`、回前台不再刷 `[cred]`；
