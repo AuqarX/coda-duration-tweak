@@ -23,7 +23,7 @@ jobs:
             -miphoneos-version-min=16.0 \
             -fobjc-arc -O2 -Wall \
             -install_name @executable_path/Frameworks/CodaDurationTweak.dylib \
-            -framework Foundation -framework UIKit \
+            -framework Foundation -framework UIKit -framework CoreGraphics \
             -framework MediaPlayer -framework Security -lcompression \
             -o CodaDurationTweak.dylib \
             src/CodaDurationTweak.m
