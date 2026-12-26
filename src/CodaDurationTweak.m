@@ -1,4 +1,6 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水三平台时长同步 + 同步开关 + 简易日志
+// 0.4.1：汽水最近播放成功判定放宽（code/status_code/err_code 数值或字符串
+//        0、success 布尔），失败日志带脱敏响应前 200 字定位返回字段
 // 0.4.0：新增汽水音乐时长同步（applog + 最近播放），删汽水探针
 //
 // 目标：给 Coda 注入后实现同平台听歌时长同步：网易云 NCBL、QQ、汽水。
@@ -42,7 +44,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.4.0";
+static NSString *const CDTVersion = @"0.4.1";
 
 // ---------------------------------------------------------------- 日志
 
@@ -2601,17 +2603,52 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
         NSDictionary *recentResponse = [self qishuiHTTP:recent];
         NSInteger recentStatus = [recentResponse[@"status"] integerValue];
         BOOL recentOK = !recentResponse[@"error"] && recentStatus >= 200 && recentStatus < 300;
+        NSString *responseBody = @"";
+        if ([recentResponse[@"data"] length]) {
+            responseBody = [[NSString alloc] initWithData:recentResponse[@"data"]
+                                               encoding:NSUTF8StringEncoding] ?: @"";
+            // 脱敏：响应里若回显 cookie/session/token 类字段，值一律抹掉再进日志。
+            NSRegularExpression *secret = [NSRegularExpression
+                regularExpressionWithPattern:
+                    @"(?i)\"(cookie|sessionid|session_id|token|access_token|refresh_token)\"\\s*:\\s*\"[^\"]*\""
+                options:0 error:nil];
+            responseBody = [secret stringByReplacingMatchesInString:responseBody options:0
+                range:NSMakeRange(0, responseBody.length) withTemplate:@"\"$1\":\"***\""];
+            responseBody = [[responseBody componentsSeparatedByCharactersInSet:
+                NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
+            if (responseBody.length > 200) responseBody = [responseBody substringToIndex:200];
+        }
         if (recentOK && [recentResponse[@"data"] length]) {
             id parsed = [NSJSONSerialization JSONObjectWithData:recentResponse[@"data"]
                                                           options:0 error:nil];
-            if ([parsed isKindOfClass:[NSDictionary class]]
-                && [((NSDictionary *)parsed)[@"status_code"] isKindOfClass:[NSNumber class]]) {
-                recentOK = [((NSDictionary *)parsed)[@"status_code"] integerValue] == 0;
+            if ([parsed isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *dict = (NSDictionary *)parsed;
+                // 成功码字段形态未实测（0.4.0 只认数值 status_code==0，
+                // 真机 HTTP 200 却判失败）：code/status_code/err_code
+                // 数值或字符串 0、success 布尔 true 都算成功；
+                // 任一码字段存在且非 0 才判失败，无码字段按 HTTP 成功。
+                BOOL sawCode = NO;
+                BOOL codeOK = YES;
+                for (NSString *key in @[@"status_code", @"code", @"err_code"]) {
+                    id value = dict[key];
+                    if ([value isKindOfClass:[NSNumber class]]
+                        || [value isKindOfClass:[NSString class]]) {
+                        sawCode = YES;
+                        if ([value integerValue] != 0) codeOK = NO;
+                    }
+                }
+                id success = dict[@"success"];
+                if ([success isKindOfClass:[NSNumber class]]) {
+                    sawCode = YES;
+                    if (![success boolValue]) codeOK = NO;
+                }
+                if (sawCode) recentOK = codeOK;
             }
         }
         CDTLog(@"[qishui] 最近播放%@ trackID=%@%@",
                recentOK ? @"已写入" : @"写入失败", segment[@"trackID"],
-               recentOK ? @"" : [NSString stringWithFormat:@" HTTP %ld", (long)recentStatus]);
+               recentOK ? @"" : [NSString stringWithFormat:@" HTTP %ld body=%@",
+                                   (long)recentStatus, responseBody]);
     }
     return @{@"outcome": @0, @"reason": @""};
 }
