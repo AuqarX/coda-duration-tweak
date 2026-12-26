@@ -1,0 +1,32 @@
+name: Build dylib
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "src/**"
+      - ".github/workflows/build.yml"
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile CodaDurationTweak.dylib (arm64)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -dynamiclib -arch arm64 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=16.0 \
+            -fobjc-arc -O2 -Wall \
+            -install_name @executable_path/Frameworks/CodaDurationTweak.dylib \
+            -framework Foundation -framework UIKit \
+            -framework MediaPlayer -framework Security \
+            -o CodaDurationTweak.dylib \
+            src/CodaDurationTweak.m
+          file CodaDurationTweak.dylib
+          otool -L CodaDurationTweak.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CodaDurationTweak-dylib
+          path: CodaDurationTweak.dylib
