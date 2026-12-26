@@ -5,8 +5,8 @@
 //   1. swizzle -[MPNowPlayingInfoCenter setNowPlayingInfo:] 拿切歌/播放/暂停边沿；
 //   2. 监听 Application Support/Coda/player-state.json 拿准确歌曲 id/平台/进度；
 //   3. 读 Keychain music.savedAccounts.v1，只枚举 provider 与凭证 key 名写日志，绝不记录凭证值；
-//   4. keyWindow 右下悬浮按钮看状态/日志（设置页为 SwiftUI hosting controller，
-//      类名/标题判断不可靠，改贴 window）。
+//   4. 只在设置页左上角贴「时长上报」按钮看状态/日志（设置页为 SwiftUI
+//      hosting controller，类名/标题判断不可靠，改扫 accessibilityLabel 判定）。
 //
 // 设计依据（Coda 0.1.7 源码核查）：
 //   - PlayerService 纯 Swift 无 @objc，不直 hook；
@@ -347,7 +347,7 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 }
 @end
 
-// ---------------------------------------------------------------- 悬浮入口
+// ---------------------------------------------------------------- 设置页入口
 
 @interface CDTLogViewController : UIViewController
 @end
@@ -423,8 +423,29 @@ static UIWindow *CDTKeyWindow(void) {
 }
 @end
 
+// 递归收集子树 accessibilityLabel（含 accessibilityElements 里的无障碍元素）。
+static void CDTCollectLabels(UIView *view, NSMutableArray<NSString *> *labels, NSInteger *budget) {
+    if (!view || *budget <= 0) return;
+    (*budget)--;
+    NSString *label = view.accessibilityLabel;
+    if (label.length && ![labels containsObject:label]) [labels addObject:label];
+    for (id element in view.accessibilityElements) {
+        if ([element respondsToSelector:@selector(accessibilityLabel)]) {
+            NSString *elementLabel = [(NSObject *)element accessibilityLabel];
+            if (elementLabel.length && ![labels containsObject:elementLabel]) {
+                [labels addObject:elementLabel];
+            }
+        }
+    }
+    for (UIView *subview in view.subviews) {
+        CDTCollectLabels(subview, labels, budget);
+        if (*budget <= 0) return;
+    }
+}
+
 @interface UIViewController (CDT)
 - (void)cdt_viewDidAppear:(BOOL)animated;
+- (void)cdt_scanForSettingsPage;
 @end
 
 @implementation UIViewController (CDT)
@@ -439,14 +460,51 @@ static UIWindow *CDTKeyWindow(void) {
         CDTLog(@"[vc] %@", className);
     }
     // 设置页是 SwiftUI hosting controller，类名/标题判断失效；
-    // 改为 keyWindow 上无 tag 按钮时贴右下悬浮按钮，全局常驻。
-    UIWindow *window = CDTKeyWindow();
-    if (!window) return;
-    UIView *existing = [window viewWithTag:CDTButtonTag];
+    // 延迟 0.3s 等 SwiftUI 内容上树后扫 accessibilityLabel 判定，
+    // 只在设置页左上角贴按钮，不做全局悬浮。
+    __weak UIViewController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf cdt_scanForSettingsPage];
+    });
+}
+
+- (void)cdt_scanForSettingsPage {
+    if (!self.view.window) return; // 已离开，不贴
+    UIView *existing = [self.view viewWithTag:CDTButtonTag];
     if (existing) {
-        [window bringSubviewToFront:existing];
+        [self.view bringSubviewToFront:existing];
         return;
     }
+    NSMutableArray<NSString *> *labels = [NSMutableArray array];
+    NSInteger budget = 2000;
+    CDTCollectLabels(self.view, labels, &budget);
+    BOOL hasAccount = NO;
+    BOOL hasGeneral = NO;
+    BOOL hasPlugins = NO;
+    for (NSString *label in labels) {
+        if ([label containsString:@"账号管理"]) hasAccount = YES;
+        if ([label containsString:@"通用"]) hasGeneral = YES;
+        if ([label containsString:@"插件"]) hasPlugins = YES;
+    }
+    BOOL isSettings = hasAccount || (hasGeneral && hasPlugins);
+    NSArray<NSString *> *sample = labels.count > 20
+        ? [labels subarrayWithRange:NSMakeRange(0, 20)] : labels;
+    // 同一页面签名只记一次判定日志，避免每次 appear 刷屏；
+    // SwiftUI 各页同为 hosting controller，按 label 签名区分。
+    static NSMutableSet<NSString *> *loggedSignatures;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ loggedSignatures = [NSMutableSet set]; });
+    NSString *signature = [sample componentsJoinedByString:@"|"];
+    if (![loggedSignatures containsObject:signature] && loggedSignatures.count < 60) {
+        [loggedSignatures addObject:signature];
+        CDTLog(@"[ui] 设置页判定%@（VC %@，label 共 %lu 个，前 %lu 个：%@）",
+               isSettings ? @"命中" : @"未命中",
+               NSStringFromClass([self class]),
+               (unsigned long)labels.count, (unsigned long)sample.count,
+               [sample componentsJoinedByString:@", "]);
+    }
+    if (!isSettings) return;
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     button.tag = CDTButtonTag;
     [button setTitle:@"时长上报" forState:UIControlStateNormal];
@@ -457,14 +515,14 @@ static UIWindow *CDTKeyWindow(void) {
     button.translatesAutoresizingMaskIntoConstraints = NO;
     [button addTarget:[CDTOpenPanelTarget shared] action:@selector(openPanel)
      forControlEvents:UIControlEventTouchUpInside];
-    [window addSubview:button];
+    [self.view addSubview:button];
     [NSLayoutConstraint activateConstraints:@[
-        [button.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-100],
-        [button.trailingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.trailingAnchor constant:-16],
+        [button.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
+        [button.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:16],
         [button.heightAnchor constraintEqualToConstant:28],
         [button.widthAnchor constraintEqualToConstant:76],
     ]];
-    CDTLog(@"[ui] 悬浮按钮已贴 keyWindow（触发 VC %@）", className);
+    CDTLog(@"[ui] 设置页左上角按钮已贴（VC %@）", NSStringFromClass([self class]));
 }
 @end
 
