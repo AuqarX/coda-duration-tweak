@@ -44,7 +44,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.4.2";
+static NSString *const CDTVersion = @"0.4.3";
 
 // ---------------------------------------------------------------- 日志
 
@@ -509,6 +509,11 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
                               forKey:[prefix stringByAppendingString:@"songs"]];
             }
         }
+        NSString *today = [self dailyDateKey];
+        BOOL sameDay = [[defaults stringForKey:[prefix stringByAppendingString:@"todayDate"]] isEqualToString:today];
+        [defaults setObject:today forKey:[prefix stringByAppendingString:@"todayDate"]];
+        [defaults setInteger:(sameDay ? [defaults integerForKey:[prefix stringByAppendingString:@"todaySeconds"]] : 0) + seconds
+                      forKey:[prefix stringByAppendingString:@"todaySeconds"]];
         [defaults setDouble:NSDate.date.timeIntervalSince1970
                      forKey:[prefix stringByAppendingString:@"lastAt"]];
     }
@@ -517,7 +522,9 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (NSDictionary *)statsForPlatform:(NSString *)platform {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSString *prefix = [NSString stringWithFormat:@"cdt.stats.%@.", platform];
+    BOOL sameDay = [[defaults stringForKey:[prefix stringByAppendingString:@"todayDate"]] isEqualToString:[self dailyDateKey]];
     return @{@"seconds": @([defaults integerForKey:[prefix stringByAppendingString:@"seconds"]]),
+             @"todaySeconds": @(sameDay ? [defaults integerForKey:[prefix stringByAppendingString:@"todaySeconds"]] : 0),
              @"songs": @([defaults integerForKey:[prefix stringByAppendingString:@"songs"]]),
              @"lastAt": @([defaults doubleForKey:[prefix stringByAppendingString:@"lastAt"]])};
 }
@@ -2886,6 +2893,11 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
                                         target:self action:@selector(copyLog)];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.navigationController setNavigationBarHidden:NO animated:animated];
+}
+
 - (void)simpleSwitchChanged {
     [NSUserDefaults.standardUserDefaults setBool:self.simpleSwitch.on forKey:@"cdt.simpleLog"];
     CDTLog(@"[sync] 简易日志%@", self.simpleSwitch.on ? @"开" : @"关");
@@ -2899,9 +2911,11 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 }
 @end
 
-// 主面板（照 Cyanic 听歌同步页）：标题「听歌同步」，三平台深色圆角卡片
-// （平台名/本机已提交时长/歌曲数/状态/说明/最近上报，开关在卡内），
-// 下方「查看日志」入口进日志页。本机累计从 0.4.2 起记，旧数据没有不编。
+// 主面板严格照 Cyanic 听歌同步页截图（0.4.3）：蓝色柱状图标+大标题左对齐，
+// 深灰大圆角卡片大内边距，平台图标+粗体名，三列大号数值+灰色标签，
+// 云端行/说明段落/最近上报相对时间；开关保留卡内右上，日志入口保留。
+// 数值用本机累计统计（0.4.2 起记，今日已上报 0.4.3 起按日记），
+// 云端数取不到显示 — 不编。
 @interface CDTSyncPanelViewController : UIViewController
 @property (nonatomic, strong) UISwitch *neteaseSwitch;
 @property (nonatomic, strong) UISwitch *qqSwitch;
@@ -2911,16 +2925,19 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 @implementation CDTSyncPanelViewController
 
 - (NSString *)durationText:(NSInteger)seconds {
-    return [NSString stringWithFormat:@"%ld小时%ld分钟",
-            (long)(seconds / 3600), (long)((seconds % 3600) / 60)];
+    NSInteger hours = seconds / 3600;
+    NSInteger minutes = (seconds % 3600) / 60;
+    if (hours > 0) return [NSString stringWithFormat:@"%ld 小时 %ld 分钟", (long)hours, (long)minutes];
+    return [NSString stringWithFormat:@"%ld 分钟", (long)minutes];
 }
 
 - (NSString *)lastReportText:(double)lastAt {
-    if (lastAt <= 0) return @"最近上报：暂无";
-    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
-    formatter.dateFormat = @"MM-dd HH:mm";
-    return [NSString stringWithFormat:@"最近上报：%@",
-            [formatter stringFromDate:[NSDate dateWithTimeIntervalSince1970:lastAt]]];
+    if (lastAt <= 0) return @"最近上报 暂无";
+    NSTimeInterval delta = NSDate.date.timeIntervalSince1970 - lastAt;
+    if (delta < 60) return @"最近上报 刚刚";
+    if (delta < 3600) return [NSString stringWithFormat:@"最近上报 %ld 分钟前", (long)(delta / 60)];
+    if (delta < 86400) return [NSString stringWithFormat:@"最近上报 %ld 小时前", (long)(delta / 3600)];
+    return [NSString stringWithFormat:@"最近上报 %ld 天前", (long)(delta / 86400)];
 }
 
 - (BOOL)hasCredentials:(NSString *)platform {
@@ -2930,98 +2947,226 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
     return NO;
 }
 
-- (UIView *)cardWithTitle:(NSString *)title platform:(NSString *)platform
-                     desc:(NSString *)desc pending:(NSUInteger)pending
-                       on:(BOOL)on action:(SEL)action y:(CGFloat)y
-                   toggle:(UISwitch **)toggleOut {
-    CGFloat width = self.view.bounds.size.width - 32;
-    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(16, y, width, 132)];
-    card.backgroundColor = [UIColor colorWithWhite:0.13 alpha:1];
-    card.layer.cornerRadius = 16;
-    card.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+- (UILabel *)label:(NSString *)text font:(UIFont *)font color:(UIColor *)color {
+    UILabel *label = [[UILabel alloc] init];
+    label.text = text;
+    label.font = font;
+    label.textColor = color;
+    label.numberOfLines = 0;
+    return label;
+}
+
+- (UIImageView *)icon:(NSString *)symbol size:(CGFloat)size color:(UIColor *)color {
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration configurationWithPointSize:size weight:UIImageSymbolWeightSemibold];
+    UIImageView *view = [[UIImageView alloc] initWithImage:
+        [[UIImage systemImageNamed:symbol withConfiguration:config]
+            imageWithTintColor:color renderingMode:UIImageRenderingModeAlwaysOriginal]];
+    view.contentMode = UIViewContentModeScaleAspectFit;
+    [view.widthAnchor constraintEqualToConstant:size + 6].active = YES;
+    [view.heightAnchor constraintEqualToConstant:size + 6].active = YES;
+    return view;
+}
+
+// 一列指标：大号粗体数值 + 下方灰色小标签（照截图三列）。
+- (UIStackView *)metricValue:(NSString *)value label:(NSString *)label {
+    UILabel *valueLabel = [self label:value
+                                 font:[UIFont systemFontOfSize:(value.length > 7 ? 16 : 21)
+                                                         weight:UIFontWeightBold]
+                                color:UIColor.whiteColor];
+    valueLabel.numberOfLines = 1;
+    valueLabel.adjustsFontSizeToFitWidth = YES;
+    valueLabel.minimumScaleFactor = 0.6;
+    UILabel *caption = [self label:label font:[UIFont systemFontOfSize:14]
+                             color:[UIColor colorWithWhite:0.62 alpha:1]];
+    UIStackView *column = [[UIStackView alloc] initWithArrangedSubviews:@[valueLabel, caption]];
+    column.axis = UILayoutConstraintAxisVertical;
+    column.spacing = 5;
+    column.alignment = UIStackViewAlignmentLeading;
+    return column;
+}
+
+- (UIView *)cardTitle:(NSString *)title symbol:(NSString *)symbol
+             platform:(NSString *)platform
+           metric1:(NSString *)metric1 caption1:(NSString *)caption1
+           metric2:(NSString *)metric2 caption2:(NSString *)caption2
+                cloud:(NSString *)cloud desc:(NSString *)desc
+              pending:(NSUInteger)pending on:(BOOL)on action:(SEL)action
+               toggle:(UISwitch **)toggleOut {
     NSDictionary *stats = [[CDTObserver shared] statsForPlatform:platform];
     NSString *status = !on ? @"已关闭"
         : (pending > 0 ? @"等待同步"
            : ([self hasCredentials:platform] ? @"已连接" : @"等待同步"));
-    UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, width - 90, 24)];
-    name.text = title;
-    name.textColor = UIColor.whiteColor;
-    name.font = [UIFont boldSystemFontOfSize:17];
-    [card addSubview:name];
+    if ([platform isEqualToString:@"netease"] && ![status isEqualToString:@"已连接"])
+        status = [NSString stringWithFormat:@"网易云音乐 · %@", status];
+
+    UIView *card = [[UIView alloc] init];
+    card.backgroundColor = [UIColor colorWithRed:0.125 green:0.122 blue:0.133 alpha:1];
+    card.layer.cornerRadius = 28;
+
+    UILabel *name = [self label:title font:[UIFont systemFontOfSize:20 weight:UIFontWeightSemibold]
+                          color:UIColor.whiteColor];
     UISwitch *toggle = [[UISwitch alloc] init];
     toggle.on = on;
-    toggle.frame = CGRectMake(width - 67, 10, 51, 31);
-    toggle.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
     [toggle addTarget:self action:action forControlEvents:UIControlEventValueChanged];
-    [card addSubview:toggle];
     *toggleOut = toggle;
-    UILabel *duration = [[UILabel alloc] initWithFrame:CGRectMake(16, 40, width - 32, 30)];
-    duration.text = [NSString stringWithFormat:@"本机已提交 %@ · %@ 首",
-                     [self durationText:[stats[@"seconds"] integerValue]], stats[@"songs"]];
-    duration.textColor = UIColor.whiteColor;
-    duration.font = [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold];
-    [card addSubview:duration];
-    UILabel *detail = [[UILabel alloc] initWithFrame:CGRectMake(16, 74, width - 32, 22)];
-    detail.text = [NSString stringWithFormat:@"%@ · %@", status, desc];
-    detail.textColor = [UIColor colorWithWhite:0.65 alpha:1];
-    detail.font = [UIFont systemFontOfSize:13];
-    [card addSubview:detail];
-    UILabel *last = [[UILabel alloc] initWithFrame:CGRectMake(16, 98, width - 32, 22)];
-    last.text = [self lastReportText:[stats[@"lastAt"] doubleValue]];
-    last.textColor = [UIColor colorWithWhite:0.65 alpha:1];
-    last.font = [UIFont systemFontOfSize:13];
-    [card addSubview:last];
-    [self.view addSubview:card];
+    UIStackView *titleRow = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self icon:symbol size:17 color:UIColor.whiteColor], name,
+        [[UIView alloc] init], toggle]];
+    titleRow.axis = UILayoutConstraintAxisHorizontal;
+    titleRow.spacing = 10;
+    titleRow.alignment = UIStackViewAlignmentCenter;
+
+    UIStackView *metrics = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self metricValue:metric1 label:caption1],
+        [self metricValue:metric2 label:caption2],
+        [self metricValue:status label:@"状态"]]];
+    metrics.axis = UILayoutConstraintAxisHorizontal;
+    metrics.distribution = UIStackViewDistributionFillEqually;
+    metrics.spacing = 12;
+    metrics.alignment = UIStackViewAlignmentTop;
+
+    UILabel *cloudLabel = [self label:cloud font:[UIFont systemFontOfSize:15]
+                                color:[UIColor colorWithWhite:0.62 alpha:1]];
+    UILabel *descLabel = [self label:desc font:[UIFont systemFontOfSize:15]
+                               color:[UIColor colorWithWhite:0.62 alpha:1]];
+    NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
+    style.lineSpacing = 4;
+    descLabel.attributedText = [[NSAttributedString alloc] initWithString:desc
+        attributes:@{NSFontAttributeName: descLabel.font,
+                     NSForegroundColorAttributeName: descLabel.textColor,
+                     NSParagraphStyleAttributeName: style}];
+    UILabel *last = [self label:[self lastReportText:[stats[@"lastAt"] doubleValue]]
+                           font:[UIFont systemFontOfSize:14]
+                          color:[UIColor colorWithWhite:0.45 alpha:1]];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[
+        titleRow, metrics, cloudLabel, descLabel, last]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 18;
+    [stack setCustomSpacing:22 afterView:titleRow];
+    [stack setCustomSpacing:20 afterView:metrics];
+    [stack setCustomSpacing:20 afterView:descLabel];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:24],
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-24],
+    ]];
     return card;
 }
 
 - (void)rebuild {
     for (UIView *subview in [self.view.subviews copy]) [subview removeFromSuperview];
     CDTObserver *observer = [CDTObserver shared];
+    NSDictionary *netease = [observer statsForPlatform:@"netease"];
+    NSDictionary *qq = [observer statsForPlatform:@"qq"];
+    NSDictionary *qishui = [observer statsForPlatform:@"qishui"];
     UISwitch *toggle = nil;
-    [self cardWithTitle:@"网易云音乐" platform:@"netease"
-                   desc:@"播放网易云歌曲时同步听歌时长"
-                pending:[observer pendingSegments].count
-                     on:CDTNetEaseSyncEnabled() action:@selector(neteaseSwitchChanged)
-                      y:104 toggle:&toggle];
+
+    UILabel *heading = [self label:@"听歌同步"
+                              font:[UIFont systemFontOfSize:30 weight:UIFontWeightBold]
+                             color:UIColor.whiteColor];
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    [close setImage:[UIImage systemImageNamed:@"xmark.circle.fill"] forState:UIControlStateNormal];
+    close.tintColor = [UIColor colorWithWhite:0.45 alpha:1];
+    [close addTarget:self action:@selector(dismiss) forControlEvents:UIControlEventTouchUpInside];
+    UIStackView *titleStack = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self icon:@"chart.bar.fill" size:24
+             color:[UIColor colorWithRed:0.20 green:0.55 blue:1.0 alpha:1]],
+        heading]];
+    titleStack.axis = UILayoutConstraintAxisHorizontal;
+    titleStack.spacing = 12;
+    titleStack.alignment = UIStackViewAlignmentCenter;
+    titleStack.translatesAutoresizingMaskIntoConstraints = NO;
+    close.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *header = [[UIView alloc] init];
+    [header addSubview:titleStack];
+    [header addSubview:close];
+    [NSLayoutConstraint activateConstraints:@[
+        [titleStack.centerXAnchor constraintEqualToAnchor:header.centerXAnchor],
+        [titleStack.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+        [header.heightAnchor constraintEqualToConstant:44],
+        [close.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
+        [close.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+    ]];
+
+    UIView *neteaseCard = [self cardTitle:@"网易云音乐" symbol:@"waveform.circle.fill"
+        platform:@"netease"
+        metric1:[self durationText:[netease[@"seconds"] integerValue]] caption1:@"本机已提交"
+        metric2:[NSString stringWithFormat:@"%@", netease[@"songs"]] caption2:@"歌曲数"
+        cloud:@"网易云云端播放次数：—"
+        desc:@"播放歌曲达到有效时长后，插件会提交实际收听时长。这里显示本机已提交的累计量，网易云听歌足迹的入账结果以官方统计为准。"
+        pending:[observer pendingSegments].count
+        on:CDTNetEaseSyncEnabled() action:@selector(neteaseSwitchChanged) toggle:&toggle];
     self.neteaseSwitch = toggle;
-    [self cardWithTitle:@"QQ音乐" platform:@"qq"
-                   desc:@"播放QQ歌曲时同步听歌时长"
-                pending:[observer qqPendingSegments].count
-                     on:CDTQQSyncEnabled() action:@selector(qqSwitchChanged)
-                      y:250 toggle:&toggle];
+    UIView *qqCard = [self cardTitle:@"QQ 音乐" symbol:@"music.note"
+        platform:@"qq"
+        metric1:[self durationText:[qq[@"todaySeconds"] integerValue]] caption1:@"今日已上报"
+        metric2:@"—" caption2:@"云端累计"
+        cloud:@"QQ 音乐本周云端听歌：—"
+        desc:@"播放 QQ 音乐曲目达到有效时长后，插件会通过官方时长接口自动上报实际收听秒数，云端累计以 QQ 音乐官方返回为准。"
+        pending:[observer qqPendingSegments].count
+        on:CDTQQSyncEnabled() action:@selector(qqSwitchChanged) toggle:&toggle];
     self.qqSwitch = toggle;
-    [self cardWithTitle:@"汽水音乐" platform:@"qishui"
-                   desc:@"播放汽水歌曲时同步，按周结算有延迟"
-                pending:[observer qishuiPendingSegments].count
-                     on:CDTQishuiSyncEnabled() action:@selector(qishuiSwitchChanged)
-                      y:396 toggle:&toggle];
+    UIView *qishuiCard = [self cardTitle:@"汽水音乐" symbol:@"drop.fill"
+        platform:@"qishui"
+        metric1:[self durationText:[qishui[@"seconds"] integerValue]] caption1:@"本机已提交"
+        metric2:[NSString stringWithFormat:@"%@", qishui[@"songs"]] caption2:@"歌曲数"
+        cloud:@"汽水音乐本周云端听歌：—"
+        desc:@"播放汽水音乐曲目达到有效时长后，插件会提交实际收听时长。汽水按周结算，官方统计有延迟，入账结果以官方统计为准。"
+        pending:[observer qishuiPendingSegments].count
+        on:CDTQishuiSyncEnabled() action:@selector(qishuiSwitchChanged) toggle:&toggle];
     self.qishuiSwitch = toggle;
+
     UIButton *logButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    logButton.frame = CGRectMake(16, 544, self.view.bounds.size.width - 32, 50);
-    logButton.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    logButton.backgroundColor = [UIColor colorWithWhite:0.13 alpha:1];
-    logButton.layer.cornerRadius = 16;
+    logButton.backgroundColor = [UIColor colorWithRed:0.125 green:0.122 blue:0.133 alpha:1];
+    logButton.layer.cornerRadius = 20;
     [logButton setTitle:@"查看日志" forState:UIControlStateNormal];
     [logButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     logButton.titleLabel.font = [UIFont systemFontOfSize:16];
+    [logButton.heightAnchor constraintEqualToConstant:54].active = YES;
     [logButton addTarget:self action:@selector(openLog)
         forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:logButton];
+
+    UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:@[
+        header, neteaseCard, qqCard, qishuiCard, logButton]];
+    content.axis = UILayoutConstraintAxisVertical;
+    content.spacing = 18;
+    [content setCustomSpacing:24 afterView:header];
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.alwaysBounceVertical = YES;
+    [self.view addSubview:scroll];
+    [scroll addSubview:content];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [content.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:18],
+        [content.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:20],
+        [content.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-20],
+        [content.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-32],
+        [content.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-40],
+    ]];
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"听歌同步";
     self.view.backgroundColor = UIColor.blackColor;
-    self.navigationItem.leftBarButtonItem =
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-                                                      target:self action:@selector(dismiss)];
     [self rebuild];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self.navigationController setNavigationBarHidden:YES animated:animated];
     [self rebuild]; // 回主面板刷新累计/状态/最近上报
 }
 
