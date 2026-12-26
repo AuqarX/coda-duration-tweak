@@ -34,7 +34,6 @@ jobs:
           name: CodaDurationTweak-dylib
           path: CodaDurationTweak.dylib
       - name: Publish Release
-        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
