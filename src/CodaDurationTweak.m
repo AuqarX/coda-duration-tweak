@@ -552,6 +552,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
     // QQ mid 候选顺序与 Coda 自身读取一致：qq.qqMid → pluginData.qqMid → pluginData._id。
     NSString *platform;
     NSString *identity;
+    id handle = nil;
     long long neteaseTrackID = 0;
     if (!platformSong) {
         platform = @"netease";
@@ -559,7 +560,6 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
         identity = [NSString stringWithFormat:@"netease:%lld", neteaseTrackID];
     } else {
         platform = [platformSong[@"source"] isKindOfClass:[NSString class]] ? platformSong[@"source"] : @"unknown";
-        id handle = nil;
         if ([platform isEqualToString:@"qq"]) {
             handle = [self stringValue:platformSong[@"qqMid"]]
                 ?: [self stringValue:pluginData[@"qqMid"]]
