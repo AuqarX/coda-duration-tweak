@@ -35,8 +35,9 @@
 #import <os/log.h>
 #import <CommonCrypto/CommonCrypto.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <compression.h>
 
-static NSString *const CDTVersion = @"0.3.0-wave3";
+static NSString *const CDTVersion = @"0.3.1-wave3";
 
 // ---------------------------------------------------------------- 日志
 
@@ -1918,29 +1919,75 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
     return out;
 }
 
-// 回执 code 解析容错：原文/去前导零/首个 { 截取。
+// raw DEFLATE 解压（COMPRESSION_ZLIB 即裸 deflate 流，与 Cyanic inflate 一致）。
+- (NSData *)qqInflate:(NSData *)data {
+    if (!data.length) return nil;
+    NSUInteger capacity = MAX((NSUInteger)65536, data.length * 4);
+    for (int attempt = 0; attempt < 4; attempt++) {
+        NSMutableData *destination = [NSMutableData dataWithLength:capacity];
+        size_t written = compression_decode_buffer(
+            destination.mutableBytes, capacity,
+            data.bytes, data.length, NULL, COMPRESSION_ZLIB);
+        if (written > 0) {
+            destination.length = written;
+            return destination;
+        }
+        capacity *= 4;
+    }
+    return nil;
+}
+
+- (NSNumber *)qqJSONCode:(NSData *)data {
+    if (!data.length) return nil;
+    id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if ([root isKindOfClass:[NSDictionary class]] && ((NSDictionary *)root)[@"code"]) {
+        return @([((NSDictionary *)root)[@"code"] integerValue]);
+    }
+    return nil;
+}
+
+// 回执 code 解析（与 Cyanic parseReportCode 逐路一致）：imusic_tj 回执是
+// JSON，有时带五字节零前缀 + zlib 包裹。依次试原文/去前导零/首个 { 截取，
+// 再试 inflate(去零后) 与 inflate(去零后跳过 2 字节 zlib 头)。
+// 波3 真机首段即栽在漏了 inflate 两路（回执不可判读被终局丢弃）。
 - (NSNumber *)qqParseReportCode:(NSData *)data {
     if (!data.length) return nil;
-    NSMutableArray<NSData *> *candidates = [NSMutableArray arrayWithObject:data];
     const uint8_t *bytes = data.bytes;
     NSUInteger start = 0;
     while (start < data.length && bytes[start] == 0) start++;
-    if (start > 0 && start < data.length) {
-        [candidates addObject:[data subdataWithRange:NSMakeRange(start, data.length - start)]];
-    }
-    for (NSUInteger i = 0; i < data.length; i++) {
-        if (bytes[i] == '{') {
-            [candidates addObject:[data subdataWithRange:NSMakeRange(i, data.length - i)]];
+    NSData *stripped = start > 0 && start < data.length
+        ? [data subdataWithRange:NSMakeRange(start, data.length - start)] : data;
+    NSMutableArray<NSData *> *candidates = [NSMutableArray arrayWithObject:data];
+    if (stripped != data) [candidates addObject:stripped];
+    const uint8_t *strippedBytes = stripped.bytes;
+    for (NSUInteger i = 0; i < stripped.length; i++) {
+        if (strippedBytes[i] == '{') {
+            [candidates addObject:[stripped subdataWithRange:NSMakeRange(i, stripped.length - i)]];
             break;
         }
     }
     for (NSData *candidate in candidates) {
-        id root = [NSJSONSerialization JSONObjectWithData:candidate options:0 error:nil];
-        if ([root isKindOfClass:[NSDictionary class]] && ((NSDictionary *)root)[@"code"]) {
-            return @([((NSDictionary *)root)[@"code"] integerValue]);
-        }
+        NSNumber *code = [self qqJSONCode:candidate];
+        if (code) return code;
+    }
+    NSMutableArray<NSData *> *inflateInputs = [NSMutableArray arrayWithObject:stripped];
+    if (stripped.length > 2) {
+        [inflateInputs addObject:[stripped subdataWithRange:NSMakeRange(2, stripped.length - 2)]];
+    }
+    for (NSData *input in inflateInputs) {
+        NSNumber *code = [self qqJSONCode:[self qqInflate:input]];
+        if (code) return code;
     }
     return nil;
+}
+
+// 回执前 64 字节 hex（只回执字节，不含凭证），判读失败时进日志定位形态。
+- (NSString *)qqReceiptHex:(NSData *)data {
+    NSUInteger count = MIN(data.length, (NSUInteger)64);
+    const uint8_t *bytes = data.bytes;
+    NSMutableString *hex = [NSMutableString stringWithCapacity:count * 2];
+    for (NSUInteger i = 0; i < count; i++) [hex appendFormat:@"%02x", bytes[i]];
+    return hex;
 }
 
 // outcome: 0 accepted / 1 preSendFailed / 2 rejected / 3 uncertain / 4 skipped
@@ -2041,8 +2088,13 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
         return @{@"outcome": status >= 500 ? @3 : @2,
                  @"reason": [NSString stringWithFormat:@"HTTP %ld", (long)status]};
     }
-    NSNumber *code = [self qqParseReportCode:response[@"data"]];
-    if (!code) return @{@"outcome": @3, @"reason": @"回执不可判读"};
+    NSData *receipt = response[@"data"];
+    NSNumber *code = [self qqParseReportCode:receipt];
+    if (!code) {
+        return @{@"outcome": @3, @"reason": [NSString stringWithFormat:
+            @"回执不可判读 len=%lu hex=%@",
+            (unsigned long)receipt.length, [self qqReceiptHex:receipt]]};
+    }
     if (code.integerValue != 0) {
         return @{@"outcome": @2, @"reason": [NSString stringWithFormat:@"服务端 code=%@", code]};
     }
