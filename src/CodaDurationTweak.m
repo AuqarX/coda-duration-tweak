@@ -7,8 +7,9 @@
 //   1. swizzle -[MPNowPlayingInfoCenter setNowPlayingInfo:] 拿切歌/播放/暂停边沿；
 //   2. 监听 Application Support/Coda/player-state.json 拿准确歌曲 id/平台/进度；
 //   3. 读 Keychain music.savedAccounts.v1，凭证现读现用，日志绝不记录凭证值；
-//   4. 双指长按（0.8s）任意页面打开状态/日志页（设置页为 SwiftUI hosting
-//      controller，类名/标题/无障碍标签判定均不可靠，改手势入口）；
+//   4. 入口：设置页左上角系统胶囊（时钟字形+「听歌时长上报」，锚点打分
+//      检测设置页、左上已有其他插件元素自动让位）；双指长按（0.8s）任意
+//      页面打开面板作兜底；
 //   5. 网易云曲目走 NCBL `_plv`/`_pld` 上报，QQ 曲目走 imusic_tj 上报
 //      （线缆层移植 Cyanic NeteaseNCBL.swift / QQDurationReporter.swift 上报子集，
 //      段会计口径同 Cyanic：暂停/切歌结算、误触 <5s 不报、每日 24h 上限、
@@ -44,7 +45,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.4.5";
+static NSString *const CDTVersion = @"0.4.6";
 
 // ---------------------------------------------------------------- 日志
 
@@ -3285,6 +3286,281 @@ static UIWindow *CDTKeyWindow(void) {
 }
 @end
 
+// ---------------------------------------------------------------- 设置页左上角胶囊入口（0.4.6）
+// 设置页是 SwiftUI hosting controller，子视图 accessibilityLabel 基本为空
+// （0.2 前实测 label 共 0 个），改扫三类锚点打分判定：
+//   ① 右上角「完成」按钮（真实 UIButton 标题或无障碍元素，位置在右上）；
+//   ② 「设置」大标题（UILabel 文本或无障碍元素）；
+//   ③ 设置页特有文本（账号管理/登录账号/自定义源管理/插件/存储空间等）。
+// 无障碍树（UIAccessibilityContainer）与视图树都扫，检测结果变化时打日志
+// 便于真机调阈值。胶囊挂在设置页 VC 的 view 上，离开设置页移除；
+// 左上角已有其他插件元素时排其右侧，放不下排其下方，不重叠。
+// 双指长按保留为兜底入口。
+
+static UIView *CDTCapsuleView = nil;
+static __weak UIViewController *CDTCapsuleHostVC = nil;
+static BOOL CDTSettingsDetected = NO;
+static NSInteger CDTSettingsMissCount = 0;
+static NSString *CDTLastDetectSignature = nil;
+
+static UIView *CDTMakeCapsuleView(void) {
+    // 系统胶囊：iOS 26 UIGlassEffect（运行时取类，低版本 SDK 头文件没有），
+    // 不可用时退 UIBlurEffect systemMaterial 毛玻璃，圆角全圆。
+    UIVisualEffect *effect = nil;
+    Class glassClass = NSClassFromString(@"UIGlassEffect");
+    if (glassClass) {
+        id glass = [[glassClass alloc] init];
+        if ([glass respondsToSelector:@selector(setInteractive:)]) {
+            [glass setValue:@YES forKey:@"interactive"];
+        }
+        if ([glass isKindOfClass:[UIVisualEffect class]]) effect = glass;
+    }
+    if (!effect) effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
+    UIVisualEffectView *capsule = [[UIVisualEffectView alloc] initWithEffect:effect];
+    capsule.layer.cornerRadius = 19;
+    capsule.layer.masksToBounds = YES;
+    capsule.accessibilityIdentifier = @"cdt.capsule";
+
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    button.accessibilityIdentifier = @"cdt.capsule.button";
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold];
+    [button setImage:[UIImage systemImageNamed:@"clock" withConfiguration:config]
+            forState:UIControlStateNormal];
+    [button setTitle:@"听歌时长上报" forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    button.tintColor = UIColor.labelColor;
+    [button setTitleColor:UIColor.labelColor forState:UIControlStateNormal];
+    button.imageEdgeInsets = UIEdgeInsetsMake(0, -4, 0, 4);
+    button.contentEdgeInsets = UIEdgeInsetsMake(0, 14, 0, 14);
+    [button addTarget:[CDTOpenPanelTarget shared]
+               action:@selector(openPanel)
+     forControlEvents:UIControlEventTouchUpInside];
+    button.frame = capsule.bounds;
+    button.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [capsule.contentView addSubview:button];
+    [button sizeToFit];
+    capsule.frame = CGRectMake(0, 0, button.frame.size.width, 38);
+    button.frame = capsule.bounds;
+    return capsule;
+}
+
+// 递归扫视图树 + 无障碍树，收集锚点。frame 一律换算到 window 坐标。
+@interface CDTSettingsScan : NSObject
+@property (nonatomic) NSInteger viewCount;
+@property (nonatomic) NSInteger a11yCount;
+@property (nonatomic) CGRect doneFrame;      // 「完成」按钮，CGRectNull 为未找到
+@property (nonatomic) CGRect titleFrame;     // 「设置」标题
+@property (nonatomic, strong) NSMutableSet<NSString *> *hits;
+@end
+@implementation CDTSettingsScan
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _doneFrame = CGRectNull;
+        _titleFrame = CGRectNull;
+        _hits = [NSMutableSet set];
+    }
+    return self;
+}
+@end
+
+static void CDTScanNoteText(CDTSettingsScan *scan, NSString *text, CGRect windowFrame, CGFloat windowWidth) {
+    if (text.length == 0) return;
+    if ([text isEqualToString:@"完成"] && CGRectIsNull(scan.doneFrame) &&
+        windowFrame.origin.y < 200 && CGRectGetMidX(windowFrame) > windowWidth * 0.55) {
+        scan.doneFrame = windowFrame;
+    } else if ([text isEqualToString:@"设置"] && CGRectIsNull(scan.titleFrame) &&
+               windowFrame.origin.y < 320) {
+        scan.titleFrame = windowFrame;
+    }
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keywords = @[@"账号管理", @"登录账号", @"导出登录数据到剪贴板", @"自定义源管理",
+                     @"插件", @"存储空间", @"AutoMix", @"通用"];
+    });
+    for (NSString *keyword in keywords) {
+        if ([text containsString:keyword]) [scan.hits addObject:keyword];
+    }
+}
+
+static void CDTScanViewTree(CDTSettingsScan *scan, UIView *view, NSInteger depth) {
+    if (!view || depth > 40 || scan.viewCount > 3000) return;
+    scan.viewCount++;
+    UIWindow *window = view.window;
+    CGRect windowFrame = window ? [view convertRect:view.bounds toView:window] : view.frame;
+    CGFloat windowWidth = window ? window.bounds.size.width : 430;
+    if ([view isKindOfClass:[UILabel class]]) {
+        CDTScanNoteText(scan, ((UILabel *)view).text, windowFrame, windowWidth);
+    }
+    if ([view isKindOfClass:[UIButton class]]) {
+        CDTScanNoteText(scan, ((UIButton *)view).currentTitle, windowFrame, windowWidth);
+    }
+    CDTScanNoteText(scan, view.accessibilityLabel, windowFrame, windowWidth);
+    // SwiftUI 文本多在无障碍树里，子视图 label 为空时靠这里。
+    if ([view respondsToSelector:@selector(numberOfAccessibilityElements)]) {
+        NSInteger count = [view numberOfAccessibilityElements];
+        if (count > 0 && count < 300) {
+            for (NSInteger i = 0; i < count; i++) {
+                id element = [view accessibilityElementAtIndex:i];
+                if (!element) continue;
+                scan.a11yCount++;
+                NSString *label = nil;
+                CGRect frame = CGRectNull;
+                if ([element respondsToSelector:@selector(accessibilityLabel)]) {
+                    label = [element accessibilityLabel];
+                }
+                if ([element respondsToSelector:@selector(accessibilityFrame)]) {
+                    frame = [element accessibilityFrame]; // 屏幕坐标，近似 window 坐标
+                }
+                CDTScanNoteText(scan, label, frame, windowWidth);
+            }
+        }
+    }
+    for (UIView *subview in view.subviews) {
+        if (subview.hidden || subview.alpha < 0.05) continue;
+        if ([subview.accessibilityIdentifier isEqualToString:@"cdt.capsule"]) continue;
+        CDTScanViewTree(scan, subview, depth + 1);
+    }
+}
+
+// 左上角让位：找 host view / window 直接子视图里占着左上区域的非宿主元素
+// （排除全屏容器、隐藏视图与自家胶囊），返回其在 host 坐标系的 frame 列表。
+static NSArray<NSValue *> *CDTTopLeftOccupants(UIView *hostView) {
+    NSMutableArray<NSValue *> *occupants = [NSMutableArray array];
+    NSMutableArray<UIView *> *candidates = [NSMutableArray arrayWithArray:hostView.subviews];
+    if (hostView.window) [candidates addObjectsFromArray:hostView.window.subviews];
+    for (UIView *view in candidates) {
+        if (view == CDTCapsuleView || view.hidden || view.alpha < 0.05) continue;
+        if ([view.accessibilityIdentifier hasPrefix:@"cdt."]) continue;
+        CGRect frame = [view convertRect:view.bounds toView:hostView];
+        // 全屏/大容器是宿主 SwiftUI 层，不算占用。
+        if (frame.size.width > hostView.bounds.size.width * 0.6) continue;
+        if (frame.size.height > 120 || frame.size.width < 20 || frame.size.height < 16) continue;
+        if (frame.origin.y > 140) continue;                    // 只看顶部区域
+        if (CGRectGetMidX(frame) > hostView.bounds.size.width * 0.55) continue; // 右侧是「完成」
+        [occupants addObject:[NSValue valueWithCGRect:frame]];
+    }
+    return occupants;
+}
+
+static void CDTRemoveCapsule(NSString *reason) {
+    if (!CDTCapsuleView) return;
+    [CDTCapsuleView removeFromSuperview];
+    CDTCapsuleView = nil;
+    CDTCapsuleHostVC = nil;
+    CDTLog(@"[ui] 设置页胶囊已移除（%@）", reason);
+}
+
+static void CDTSettingsWatcherTick(void) {
+    // 找最上层非自家面板的 presented VC 作为候选（面板开着时胶囊保留在下层）。
+    UIViewController *candidate = CDTKeyWindow().rootViewController;
+    if (!candidate) return;
+    while (candidate.presentedViewController) {
+        UIViewController *next = candidate.presentedViewController;
+        if ([next isKindOfClass:[UINavigationController class]] &&
+            [((UINavigationController *)next).topViewController isKindOfClass:[CDTSyncPanelViewController class]]) {
+            break;
+        }
+        candidate = next;
+    }
+    BOOL isPresented = candidate.presentingViewController != nil;
+    CDTSettingsScan *scan = [[CDTSettingsScan alloc] init];
+    if (isPresented) CDTScanViewTree(scan, candidate.view, 0);
+    NSInteger score = 0;
+    if (!CGRectIsNull(scan.doneFrame)) score += 3;
+    if (!CGRectIsNull(scan.titleFrame)) score += 3;
+    score += MIN((NSInteger)scan.hits.count, 3);
+    BOOL detected = isPresented && score >= 5;
+
+    NSString *signature = [NSString stringWithFormat:@"%@|%ld|%@|%@",
+        NSStringFromClass([candidate class]), (long)score,
+        NSStringFromCGRect(scan.doneFrame),
+        [[scan.hits allObjects] sortedArrayUsingSelector:@selector(compare:)]];
+    if (![signature isEqualToString:CDTLastDetectSignature]) {
+        CDTLastDetectSignature = signature;
+        CDTLog(@"[ui] 设置页检测 candidate=%@ presented=%d score=%ld views=%ld a11y=%ld "
+               @"完成=%@ 设置标题=%@ 命中=%@ -> %@",
+               NSStringFromClass([candidate class]), isPresented, (long)score,
+               (long)scan.viewCount, (long)scan.a11yCount,
+               NSStringFromCGRect(scan.doneFrame), NSStringFromCGRect(scan.titleFrame),
+               [[scan.hits allObjects] sortedArrayUsingSelector:@selector(compare:)],
+               detected ? @"是设置页" : @"非设置页");
+    }
+
+    if (!detected) {
+        CDTSettingsMissCount++;
+        if (CDTSettingsDetected && CDTSettingsMissCount >= 2) {
+            CDTSettingsDetected = NO;
+            CDTRemoveCapsule(@"离开设置页");
+        }
+        return;
+    }
+    CDTSettingsMissCount = 0;
+    CDTSettingsDetected = YES;
+
+    UIView *hostView = candidate.view;
+    if (!CDTCapsuleView) CDTCapsuleView = CDTMakeCapsuleView();
+    if (CDTCapsuleView.superview != hostView) {
+        [CDTCapsuleView removeFromSuperview];
+        [hostView addSubview:CDTCapsuleView];
+        CDTCapsuleHostVC = candidate;
+        CDTLog(@"[ui] 设置页胶囊已挂左上角 host=%@", NSStringFromClass([candidate class]));
+    }
+    [hostView bringSubviewToFront:CDTCapsuleView];
+
+    // 定位：与「完成」同行（中心对齐），左对齐安全区 +16；无「完成」锚点时贴顶 +12。
+    CGFloat width = CDTCapsuleView.frame.size.width;
+    CGFloat height = 38;
+    CGFloat x = hostView.safeAreaInsets.left + 16;
+    CGFloat y = hostView.safeAreaInsets.top + 12;
+    if (!CGRectIsNull(scan.doneFrame) && hostView.window) {
+        CGRect doneInHost = [hostView.window convertRect:scan.doneFrame toView:hostView];
+        y = CGRectGetMidY(doneInHost) - height / 2;
+        height = MAX(36, MIN(44, doneInHost.size.height));
+    }
+    // 让位：与已有左上元素重叠则排其右侧，右侧放不下（会撞「完成」）排其下方。
+    CGRect proposed = CGRectMake(x, y, width, height);
+    for (NSValue *value in CDTTopLeftOccupants(hostView)) {
+        CGRect occupant = value.CGRectValue;
+        if (!CGRectIntersectsRect(proposed, occupant)) continue;
+        CGFloat rightX = CGRectGetMaxX(occupant) + 8;
+        CGFloat limitX = hostView.bounds.size.width - width - 16;
+        if (!CGRectIsNull(scan.doneFrame) && hostView.window) {
+            CGRect doneInHost = [hostView.window convertRect:scan.doneFrame toView:hostView];
+            limitX = MIN(limitX, doneInHost.origin.x - width - 8);
+        }
+        if (rightX <= limitX) {
+            proposed.origin.x = rightX;
+            CDTLog(@"[ui] 胶囊让位：左上已有元素 %@，排其右侧 x=%.0f",
+                   NSStringFromCGRect(occupant), rightX);
+        } else {
+            proposed.origin.x = x;
+            proposed.origin.y = CGRectGetMaxY(occupant) + 8;
+            CDTLog(@"[ui] 胶囊让位：左上已有元素 %@，右侧放不下排其下方 y=%.0f",
+                   NSStringFromCGRect(occupant), proposed.origin.y);
+        }
+    }
+    if (!CGRectEqualToRect(CDTCapsuleView.frame, proposed)) {
+        CDTCapsuleView.frame = proposed;
+        CDTCapsuleView.layer.cornerRadius = height / 2;
+    }
+}
+
+static void CDTStartSettingsWatcher(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSTimer *timer = [NSTimer timerWithTimeInterval:0.6
+                                                 repeats:YES
+                                                   block:^(NSTimer *t) {
+            CDTSettingsWatcherTick();
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+        CDTLog(@"[ui] 设置页胶囊 watcher 已启动");
+    });
+}
+
 // 给 window 挂双指长按（每 window 只挂一次，关联对象打标）。
 static void CDTInstallGestureIfNeeded(UIWindow *window) {
     if (!window) return;
@@ -3334,5 +3610,6 @@ static void CDTInit(void) {
                    @selector(viewDidAppear:),
                    @selector(cdt_viewDidAppear:));
         [[CDTObserver shared] start];
+        CDTStartSettingsWatcher();
     });
 }
