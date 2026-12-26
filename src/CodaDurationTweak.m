@@ -44,7 +44,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.4.1";
+static NSString *const CDTVersion = @"0.4.2";
 
 // ---------------------------------------------------------------- 日志
 
@@ -432,6 +432,8 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 + (instancetype)shared;
 - (void)start;
 - (NSString *)statusSummary;
+- (void)recordStatsPlatform:(NSString *)platform seconds:(NSInteger)seconds trackKey:(NSString *)trackKey;
+- (NSDictionary *)statsForPlatform:(NSString *)platform;
 @end
 
 @interface CDTObserver ()
@@ -485,6 +487,39 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
         (unsigned long)[self qishuiPendingSegments].count,
         self.lastQishuiResult ?: @"（暂无）",
         self.credentialSummary.count ? [self.credentialSummary componentsJoinedByString:@"\n"] : @"（未枚举到）"];
+}
+
+// 本机累计统计（0.4.2 起记，旧数据没有不编）：每平台累计秒数/歌曲数
+// （按 trackKey 去重）/最近上报时间，落 NSUserDefaults。
+- (void)recordStatsPlatform:(NSString *)platform seconds:(NSInteger)seconds trackKey:(NSString *)trackKey {
+    if (seconds <= 0) return;
+    @synchronized (self) {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        NSString *prefix = [NSString stringWithFormat:@"cdt.stats.%@.", platform];
+        [defaults setInteger:[defaults integerForKey:[prefix stringByAppendingString:@"seconds"]] + seconds
+                      forKey:[prefix stringByAppendingString:@"seconds"]];
+        if (trackKey.length) {
+            NSMutableArray<NSString *> *seen = [[defaults arrayForKey:[prefix stringByAppendingString:@"seen"]] mutableCopy]
+                ?: [NSMutableArray array];
+            if (![seen containsObject:trackKey]) {
+                [seen addObject:trackKey];
+                if (seen.count > 5000) [seen removeObjectsInRange:NSMakeRange(0, seen.count - 5000)];
+                [defaults setObject:seen forKey:[prefix stringByAppendingString:@"seen"]];
+                [defaults setInteger:[defaults integerForKey:[prefix stringByAppendingString:@"songs"]] + 1
+                              forKey:[prefix stringByAppendingString:@"songs"]];
+            }
+        }
+        [defaults setDouble:NSDate.date.timeIntervalSince1970
+                     forKey:[prefix stringByAppendingString:@"lastAt"]];
+    }
+}
+
+- (NSDictionary *)statsForPlatform:(NSString *)platform {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *prefix = [NSString stringWithFormat:@"cdt.stats.%@.", platform];
+    return @{@"seconds": @([defaults integerForKey:[prefix stringByAppendingString:@"seconds"]]),
+             @"songs": @([defaults integerForKey:[prefix stringByAppendingString:@"songs"]]),
+             @"lastAt": @([defaults doubleForKey:[prefix stringByAppendingString:@"lastAt"]])};
 }
 
 #pragma mark - player-state.json
@@ -961,6 +996,8 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
             if (rest.count) [rest removeObjectAtIndex:0];
             [self savePendingSegments:rest];
             [self addDailyReportedSeconds:[segment[@"seconds"] integerValue]];
+            [self recordStatsPlatform:@"netease" seconds:[segment[@"seconds"] integerValue]
+                             trackKey:[NSString stringWithFormat:@"%@", segment[@"trackID"]]];
             CDTLog(@"[ncbl] _pld 已接收 trackID=%@ seconds=%@ 待补剩 %lu",
                    segment[@"trackID"], segment[@"seconds"], (unsigned long)rest.count);
             self.lastNCBLResult = [NSString stringWithFormat:@"_pld 已接收 %@s", segment[@"seconds"]];
@@ -1388,6 +1425,8 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
             if (found >= 0) [segments removeObjectAtIndex:found];
             [self saveQQPendingSegments:segments];
             if (outcome == 0) {
+                [self recordStatsPlatform:@"qq" seconds:[segment[@"seconds"] integerValue]
+                                 trackKey:segment[@"songMid"]];
                 CDTLog(@"[qq] 已入账确认 mid=%@ seconds=%@ 待补剩 %lu",
                        segment[@"songMid"], segment[@"seconds"], (unsigned long)segments.count);
                 self.lastQQResult = [NSString stringWithFormat:@"已入账 %@s", segment[@"seconds"]];
@@ -2244,18 +2283,31 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
     [data writeToFile:[self qishuiPendingPath] atomically:YES];
 }
 
+// 待补文件读-改-写必须串行：结算/开播在主线程入队、补发在汽水队列
+// 改 attempted，两边无锁并发会把 attempted 覆盖回 NO 致同段重复发送
+// （0.4.1 真机 280s 发两次）。所有 RMW 段进同一把锁，发送本身在锁外。
+static NSLock *CDTQishuiPendingLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
+    return lock;
+}
+
 - (void)enqueueQishuiSegment:(NSDictionary *)segment {
     NSMutableDictionary *pending = [segment mutableCopy];
+    pending[@"id"] = NSUUID.UUID.UUIDString;
     pending[@"queuedAt"] = @((long long)NSDate.date.timeIntervalSince1970);
     pending[@"attemptCount"] = @0;
     pending[@"nextAttemptAt"] = @0;
     pending[@"attempted"] = @NO;
+    [CDTQishuiPendingLock() lock];
     NSMutableArray<NSDictionary *> *segments = [self qishuiPendingSegments];
     [segments addObject:pending];
     if (segments.count > 100) {
         [segments removeObjectsInRange:NSMakeRange(0, segments.count - 100)];
     }
     [self saveQishuiPendingSegments:segments];
+    [CDTQishuiPendingLock() unlock];
 }
 
 - (NSInteger)qishuiDailyReportedSeconds {
@@ -2327,6 +2379,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
                                             DISPATCH_QUEUE_SERIAL);
     });
     dispatch_async(qishuiQueue, ^{
+        [CDTQishuiPendingLock() lock];
         NSMutableArray<NSDictionary *> *segments = [self qishuiPendingSegments];
         long long now = (long long)NSDate.date.timeIntervalSince1970;
         NSMutableArray<NSDictionary *> *kept = [NSMutableArray array];
@@ -2336,34 +2389,34 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
             [kept addObject:segment];
         }
         if (kept.count != segments.count) [self saveQishuiPendingSegments:kept];
+        [CDTQishuiPendingLock() unlock];
         NSInteger tried = 0;
         while (tried < 3) {
             if (!CDTQishuiSyncEnabled()) break;
+            [CDTQishuiPendingLock() lock];
             segments = [self qishuiPendingSegments];
             NSInteger index = -1;
             for (NSInteger i = 0; i < (NSInteger)segments.count; i++) {
-                if ([segments[i][@"nextAttemptAt"] longLongValue] <= now) { index = i; break; }
+                if (![segments[i][@"attempted"] boolValue]
+                    && [segments[i][@"nextAttemptAt"] longLongValue] <= now) { index = i; break; }
             }
-            if (index < 0) break;
+            if (index < 0) { [CDTQishuiPendingLock() unlock]; break; }
             NSMutableDictionary *segment = [segments[index] mutableCopy];
+            if (!segment[@"id"]) segment[@"id"] = NSUUID.UUID.UUIDString;
             segment[@"attempted"] = @YES;
             segments[index] = segment;
             [self saveQishuiPendingSegments:segments]; // 先落盘后发送
+            [CDTQishuiPendingLock() unlock];
             tried++;
             NSDictionary *result = [self sendQishuiSegment:segment];
             NSInteger outcome = [result[@"outcome"] integerValue];
             NSString *reason = result[@"reason"] ?: @"";
+            [CDTQishuiPendingLock() lock];
             segments = [self qishuiPendingSegments];
             NSInteger found = -1;
             for (NSInteger i = 0; i < (NSInteger)segments.count; i++) {
                 NSDictionary *candidate = segments[i];
-                if ([candidate[@"attempted"] boolValue]
-                    && [candidate[@"queuedAt"] longLongValue] == [segment[@"queuedAt"] longLongValue]
-                    && [candidate[@"trackID"] isEqual:segment[@"trackID"]]
-                    && [candidate[@"kind"] isEqual:segment[@"kind"]]) {
-                    found = i;
-                    break;
-                }
+                if ([candidate[@"id"] isEqual:segment[@"id"]]) { found = i; break; }
             }
             if (outcome == 1) { // 发送前失败：退避留队
                 NSInteger attempts = [segment[@"attemptCount"] integerValue] + 1;
@@ -2374,6 +2427,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
                 segment[@"queuedAt"] = @(now);
                 if (found >= 0) segments[found] = segment;
                 [self saveQishuiPendingSegments:segments];
+                [CDTQishuiPendingLock() unlock];
                 CDTLog(@"[qishui] 发送前失败留队 kind=%@ trackID=%@ 原因=%@ 待补剩 %lu，%lds 后重试",
                        segment[@"kind"], segment[@"trackID"], reason,
                        (unsigned long)segments.count, (long)delay);
@@ -2382,9 +2436,12 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
             }
             if (found >= 0) [segments removeObjectAtIndex:found];
             [self saveQishuiPendingSegments:segments];
+            [CDTQishuiPendingLock() unlock];
             if (outcome == 0) {
                 if ([segment[@"kind"] isEqualToString:@"duration"]) {
                     [self addQishuiDailyReportedSeconds:[segment[@"seconds"] integerValue]];
+                    [self recordStatsPlatform:@"qishui" seconds:[segment[@"seconds"] integerValue]
+                                     trackKey:segment[@"trackID"]];
                 }
                 CDTLog(@"[qishui] 已发送 kind=%@ trackID=%@%@ 待补剩 %lu",
                        segment[@"kind"], segment[@"trackID"],
@@ -2591,15 +2648,69 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
                  @"reason": [NSString stringWithFormat:@"applog HTTP %ld", (long)status]};
     }
     // 开播段顺带写最近播放（带手机登录 cookie，可回读验证）。
-    if ([segment[@"kind"] isEqualToString:@"start"] && cookie.length) {
+    if ([segment[@"kind"] isEqualToString:@"start"] && (cookie.length || credentials[@"sessionid"].length)) {
+        // 0.4.1 真机回 1000006 ERR_REQUEST_FORBIDDEN：qishui-api 实测口径
+        // 请求带 TT 公共 query（aid/app_name/device_id/iid/version/channel/
+        // device_platform 等）+ LunaPC UA + X-SS-STUB，0.4.0/0.4.1 三样全缺。
+        // device_id/iid 用本机合成持久身份（与 applog 同 device_id）。
+        NSString *installID = [self persistedSyntheticValueForKey:@"cdt.qishuiInstallID" generator:^NSString * {
+            NSData *random = CDTRandomData(8);
+            uint64_t value = 0;
+            memcpy(&value, random.bytes, sizeof(value));
+            return [NSString stringWithFormat:@"%llu",
+                    (unsigned long long)(1000000000000000ULL + value % 9000000000000000ULL)];
+        }];
+        NSDictionary<NSString *, NSString *> *common = @{
+            @"aid": @"386088", @"app_name": @"luna_pc", @"region": @"cn",
+            @"geo_region": @"cn", @"os_region": @"cn", @"sim_region": @"",
+            @"device_id": deviceID, @"cdid": @"", @"iid": installID,
+            @"version_name": @"3.7.0", @"version_code": @"3.7.0",
+            @"channel": @"official", @"build_mode": @"master",
+            @"network_carrier": @"", @"ac": @"wifi",
+            @"tz_name": NSTimeZone.localTimeZone.name ?: @"Asia/Shanghai",
+            @"resolution": @"", @"device_platform": @"windows",
+            @"device_type": @"Windows", @"os_version": @"Windows 10 Pro",
+            @"fp": deviceID,
+        };
+        NSMutableArray<NSString *> *pairs = [NSMutableArray array];
+        for (NSString *key in common) {
+            [pairs addObject:[NSString stringWithFormat:@"%@=%@", key,
+                [common[key] stringByAddingPercentEncodingWithAllowedCharacters:
+                    NSCharacterSet.URLQueryAllowedCharacterSet]]];
+        }
+        NSString *recentURL = [NSString stringWithFormat:
+            @"https://api.qishui.com/luna/me/recently-played?%@",
+            [pairs componentsJoinedByString:@"&"]];
         NSDictionary *recentBody = @{@"track_ids": @[segment[@"trackID"]]};
+        NSData *recentBodyData = [NSJSONSerialization dataWithJSONObject:recentBody
+                                                                 options:0 error:nil];
         NSMutableURLRequest *recent = [NSMutableURLRequest requestWithURL:
-            [NSURL URLWithString:@"https://api.qishui.com/luna/me/recently-played"]];
+            [NSURL URLWithString:recentURL]];
         recent.HTTPMethod = @"POST";
         [recent setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        [recent setValue:cookie forHTTPHeaderField:@"Cookie"];
-        recent.HTTPBody = [NSJSONSerialization dataWithJSONObject:recentBody
-                                                           options:0 error:nil];
+        [recent setValue:@"LunaPC/3.7.0(official)" forHTTPHeaderField:@"User-Agent"];
+        [recent setValue:@"https://www.qishui.com/" forHTTPHeaderField:@"Referer"];
+        unsigned char recentDigest[CC_MD5_DIGEST_LENGTH];
+        CC_MD5(recentBodyData.bytes, (CC_LONG)recentBodyData.length, recentDigest);
+        NSMutableString *recentStub = [NSMutableString stringWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
+        for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) {
+            [recentStub appendFormat:@"%02X", recentDigest[i]];
+        }
+        [recent setValue:recentStub forHTTPHeaderField:@"X-SS-STUB"];
+        // cookie 拼法：凭证 cookie 若已是 name=value 串原样带；缺 sessionid
+        // 时用 sessionid 凭证补拼（只拼不记日志）。
+        NSString *cookieHeader = cookie ?: @"";
+        NSString *sessionID = credentials[@"sessionid"] ?: @"";
+        if (sessionID.length && ![cookieHeader containsString:@"sessionid="]) {
+            NSString *pair = [NSString stringWithFormat:@"sessionid=%@", sessionID];
+            cookieHeader = cookieHeader.length
+                ? [NSString stringWithFormat:@"%@; %@", cookieHeader, pair] : pair;
+        }
+        if (cookieHeader.length && ![cookieHeader containsString:@"="]) {
+            cookieHeader = [NSString stringWithFormat:@"sessionid=%@", cookieHeader];
+        }
+        [recent setValue:cookieHeader forHTTPHeaderField:@"Cookie"];
+        recent.HTTPBody = recentBodyData;
         NSDictionary *recentResponse = [self qishuiHTTP:recent];
         NSInteger recentStatus = [recentResponse[@"status"] integerValue];
         BOOL recentOK = !recentResponse[@"error"] && recentStatus >= 200 && recentStatus < 300;
@@ -2718,9 +2829,6 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 
 @interface CDTLogViewController : UIViewController
 @property (nonatomic, strong) UITextView *textView;
-@property (nonatomic, strong) UISwitch *neteaseSwitch;
-@property (nonatomic, strong) UISwitch *qqSwitch;
-@property (nonatomic, strong) UISwitch *qishuiSwitch;
 @property (nonatomic, strong) UISwitch *simpleSwitch;
 @end
 
@@ -2750,40 +2858,24 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
         [self displayedLog]];
 }
 
-- (UISwitch *)addSwitchRow:(NSString *)title y:(CGFloat)y on:(BOOL)on action:(SEL)action {
-    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(16, y, 220, 31)];
-    label.text = title;
-    label.font = [UIFont systemFontOfSize:15];
-    [self.view addSubview:label];
-    UISwitch *toggle = [[UISwitch alloc] init];
-    toggle.on = on;
-    toggle.frame = CGRectMake(self.view.bounds.size.width - 67, y, 51, 31);
-    toggle.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-    [toggle addTarget:self action:action forControlEvents:UIControlEventValueChanged];
-    [self.view addSubview:toggle];
-    return toggle;
-}
-
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"时长上报插件";
+    self.title = @"日志";
     self.view.backgroundColor = UIColor.systemBackgroundColor;
-    CGFloat top = 100;
-    self.neteaseSwitch = [self addSwitchRow:@"网易云时长同步" y:top
-                                         on:CDTNetEaseSyncEnabled()
-                                     action:@selector(neteaseSwitchChanged)];
-    self.qqSwitch = [self addSwitchRow:@"QQ时长同步" y:top + 44
-                                    on:CDTQQSyncEnabled()
-                                action:@selector(qqSwitchChanged)];
-    self.qishuiSwitch = [self addSwitchRow:@"汽水时长同步" y:top + 88
-                                        on:CDTQishuiSyncEnabled()
-                                    action:@selector(qishuiSwitchChanged)];
-    self.simpleSwitch = [self addSwitchRow:@"简易日志" y:top + 132
-                                        on:CDTSimpleLogEnabled()
-                                    action:@selector(simpleSwitchChanged)];
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(16, 100, 220, 31)];
+    label.text = @"简易日志";
+    label.font = [UIFont systemFontOfSize:15];
+    [self.view addSubview:label];
+    self.simpleSwitch = [[UISwitch alloc] init];
+    self.simpleSwitch.on = CDTSimpleLogEnabled();
+    self.simpleSwitch.frame = CGRectMake(self.view.bounds.size.width - 67, 100, 51, 31);
+    self.simpleSwitch.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    [self.simpleSwitch addTarget:self action:@selector(simpleSwitchChanged)
+                forControlEvents:UIControlEventValueChanged];
+    [self.view addSubview:self.simpleSwitch];
     self.textView = [[UITextView alloc] initWithFrame:
-        CGRectMake(0, top + 176, self.view.bounds.size.width,
-                   self.view.bounds.size.height - top - 176)];
+        CGRectMake(0, 144, self.view.bounds.size.width,
+                   self.view.bounds.size.height - 144)];
     self.textView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.textView.editable = NO;
     self.textView.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
@@ -2792,30 +2884,6 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
     self.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithTitle:@"复制" style:UIBarButtonItemStylePlain
                                         target:self action:@selector(copyLog)];
-    self.navigationItem.leftBarButtonItem =
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-                                                      target:self action:@selector(dismiss)];
-}
-
-- (void)neteaseSwitchChanged {
-    [NSUserDefaults.standardUserDefaults setBool:self.neteaseSwitch.on forKey:@"cdt.neteaseSync"];
-    CDTLog(@"[sync] 网易云时长同步%@", self.neteaseSwitch.on ? @"开" : @"关");
-    if (self.neteaseSwitch.on) [[CDTObserver shared] flushPendingSegments];
-    [self refreshText];
-}
-
-- (void)qqSwitchChanged {
-    [NSUserDefaults.standardUserDefaults setBool:self.qqSwitch.on forKey:@"cdt.qqSync"];
-    CDTLog(@"[sync] QQ时长同步%@", self.qqSwitch.on ? @"开" : @"关");
-    if (self.qqSwitch.on) [[CDTObserver shared] flushQQPendingSegments];
-    [self refreshText];
-}
-
-- (void)qishuiSwitchChanged {
-    [NSUserDefaults.standardUserDefaults setBool:self.qishuiSwitch.on forKey:@"cdt.qishuiSync"];
-    CDTLog(@"[sync] 汽水时长同步%@", self.qishuiSwitch.on ? @"开" : @"关");
-    if (self.qishuiSwitch.on) [[CDTObserver shared] flushQishuiPendingSegments];
-    [self refreshText];
 }
 
 - (void)simpleSwitchChanged {
@@ -2829,6 +2897,160 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
         [NSString stringWithFormat:@"%@\n\n%@", [CDTObserver shared].statusSummary,
          [self displayedLog]];
 }
+@end
+
+// 主面板（照 Cyanic 听歌同步页）：标题「听歌同步」，三平台深色圆角卡片
+// （平台名/本机已提交时长/歌曲数/状态/说明/最近上报，开关在卡内），
+// 下方「查看日志」入口进日志页。本机累计从 0.4.2 起记，旧数据没有不编。
+@interface CDTSyncPanelViewController : UIViewController
+@property (nonatomic, strong) UISwitch *neteaseSwitch;
+@property (nonatomic, strong) UISwitch *qqSwitch;
+@property (nonatomic, strong) UISwitch *qishuiSwitch;
+@end
+
+@implementation CDTSyncPanelViewController
+
+- (NSString *)durationText:(NSInteger)seconds {
+    return [NSString stringWithFormat:@"%ld小时%ld分钟",
+            (long)(seconds / 3600), (long)((seconds % 3600) / 60)];
+}
+
+- (NSString *)lastReportText:(double)lastAt {
+    if (lastAt <= 0) return @"最近上报：暂无";
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.dateFormat = @"MM-dd HH:mm";
+    return [NSString stringWithFormat:@"最近上报：%@",
+            [formatter stringFromDate:[NSDate dateWithTimeIntervalSince1970:lastAt]]];
+}
+
+- (BOOL)hasCredentials:(NSString *)platform {
+    for (NSString *line in [CDTObserver shared].credentialSummary ?: @[]) {
+        if ([line hasPrefix:[platform stringByAppendingString:@"："]]) return YES;
+    }
+    return NO;
+}
+
+- (UIView *)cardWithTitle:(NSString *)title platform:(NSString *)platform
+                     desc:(NSString *)desc pending:(NSUInteger)pending
+                       on:(BOOL)on action:(SEL)action y:(CGFloat)y
+                   toggle:(UISwitch **)toggleOut {
+    CGFloat width = self.view.bounds.size.width - 32;
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(16, y, width, 132)];
+    card.backgroundColor = [UIColor colorWithWhite:0.13 alpha:1];
+    card.layer.cornerRadius = 16;
+    card.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    NSDictionary *stats = [[CDTObserver shared] statsForPlatform:platform];
+    NSString *status = !on ? @"已关闭"
+        : (pending > 0 ? @"等待同步"
+           : ([self hasCredentials:platform] ? @"已连接" : @"等待同步"));
+    UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, width - 90, 24)];
+    name.text = title;
+    name.textColor = UIColor.whiteColor;
+    name.font = [UIFont boldSystemFontOfSize:17];
+    [card addSubview:name];
+    UISwitch *toggle = [[UISwitch alloc] init];
+    toggle.on = on;
+    toggle.frame = CGRectMake(width - 67, 10, 51, 31);
+    toggle.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    [toggle addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+    [card addSubview:toggle];
+    *toggleOut = toggle;
+    UILabel *duration = [[UILabel alloc] initWithFrame:CGRectMake(16, 40, width - 32, 30)];
+    duration.text = [NSString stringWithFormat:@"本机已提交 %@ · %@ 首",
+                     [self durationText:[stats[@"seconds"] integerValue]], stats[@"songs"]];
+    duration.textColor = UIColor.whiteColor;
+    duration.font = [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold];
+    [card addSubview:duration];
+    UILabel *detail = [[UILabel alloc] initWithFrame:CGRectMake(16, 74, width - 32, 22)];
+    detail.text = [NSString stringWithFormat:@"%@ · %@", status, desc];
+    detail.textColor = [UIColor colorWithWhite:0.65 alpha:1];
+    detail.font = [UIFont systemFontOfSize:13];
+    [card addSubview:detail];
+    UILabel *last = [[UILabel alloc] initWithFrame:CGRectMake(16, 98, width - 32, 22)];
+    last.text = [self lastReportText:[stats[@"lastAt"] doubleValue]];
+    last.textColor = [UIColor colorWithWhite:0.65 alpha:1];
+    last.font = [UIFont systemFontOfSize:13];
+    [card addSubview:last];
+    [self.view addSubview:card];
+    return card;
+}
+
+- (void)rebuild {
+    for (UIView *subview in [self.view.subviews copy]) [subview removeFromSuperview];
+    CDTObserver *observer = [CDTObserver shared];
+    UISwitch *toggle = nil;
+    [self cardWithTitle:@"网易云音乐" platform:@"netease"
+                   desc:@"播放网易云歌曲时同步听歌时长"
+                pending:[observer pendingSegments].count
+                     on:CDTNetEaseSyncEnabled() action:@selector(neteaseSwitchChanged)
+                      y:104 toggle:&toggle];
+    self.neteaseSwitch = toggle;
+    [self cardWithTitle:@"QQ音乐" platform:@"qq"
+                   desc:@"播放QQ歌曲时同步听歌时长"
+                pending:[observer qqPendingSegments].count
+                     on:CDTQQSyncEnabled() action:@selector(qqSwitchChanged)
+                      y:250 toggle:&toggle];
+    self.qqSwitch = toggle;
+    [self cardWithTitle:@"汽水音乐" platform:@"qishui"
+                   desc:@"播放汽水歌曲时同步，按周结算有延迟"
+                pending:[observer qishuiPendingSegments].count
+                     on:CDTQishuiSyncEnabled() action:@selector(qishuiSwitchChanged)
+                      y:396 toggle:&toggle];
+    self.qishuiSwitch = toggle;
+    UIButton *logButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    logButton.frame = CGRectMake(16, 544, self.view.bounds.size.width - 32, 50);
+    logButton.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    logButton.backgroundColor = [UIColor colorWithWhite:0.13 alpha:1];
+    logButton.layer.cornerRadius = 16;
+    [logButton setTitle:@"查看日志" forState:UIControlStateNormal];
+    [logButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    logButton.titleLabel.font = [UIFont systemFontOfSize:16];
+    [logButton addTarget:self action:@selector(openLog)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:logButton];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"听歌同步";
+    self.view.backgroundColor = UIColor.blackColor;
+    self.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                      target:self action:@selector(dismiss)];
+    [self rebuild];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self rebuild]; // 回主面板刷新累计/状态/最近上报
+}
+
+- (void)openLog {
+    [self.navigationController pushViewController:[[CDTLogViewController alloc] init]
+                                         animated:YES];
+}
+
+- (void)neteaseSwitchChanged {
+    [NSUserDefaults.standardUserDefaults setBool:self.neteaseSwitch.on forKey:@"cdt.neteaseSync"];
+    CDTLog(@"[sync] 网易云时长同步%@", self.neteaseSwitch.on ? @"开" : @"关");
+    if (self.neteaseSwitch.on) [[CDTObserver shared] flushPendingSegments];
+    [self rebuild];
+}
+
+- (void)qqSwitchChanged {
+    [NSUserDefaults.standardUserDefaults setBool:self.qqSwitch.on forKey:@"cdt.qqSync"];
+    CDTLog(@"[sync] QQ时长同步%@", self.qqSwitch.on ? @"开" : @"关");
+    if (self.qqSwitch.on) [[CDTObserver shared] flushQQPendingSegments];
+    [self rebuild];
+}
+
+- (void)qishuiSwitchChanged {
+    [NSUserDefaults.standardUserDefaults setBool:self.qishuiSwitch.on forKey:@"cdt.qishuiSync"];
+    CDTLog(@"[sync] 汽水时长同步%@", self.qishuiSwitch.on ? @"开" : @"关");
+    if (self.qishuiSwitch.on) [[CDTObserver shared] flushQishuiPendingSegments];
+    [self rebuild];
+}
+
 - (void)dismiss { [self dismissViewControllerAnimated:YES completion:nil]; }
 @end
 
@@ -2867,11 +3089,11 @@ static UIWindow *CDTKeyWindow(void) {
     while (top.presentedViewController) {
         top = top.presentedViewController;
         if ([top isKindOfClass:[UINavigationController class]] &&
-            [((UINavigationController *)top).topViewController isKindOfClass:[CDTLogViewController class]]) {
+            [((UINavigationController *)top).topViewController isKindOfClass:[CDTSyncPanelViewController class]]) {
             return; // 日志页已在顶层，不重复 present
         }
     }
-    CDTLogViewController *panel = [[CDTLogViewController alloc] init];
+    CDTSyncPanelViewController *panel = [[CDTSyncPanelViewController alloc] init];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:panel];
     [top presentViewController:nav animated:YES completion:nil];
 }
