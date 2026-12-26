@@ -54,7 +54,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.4.8";
+static NSString *const CDTVersion = @"0.4.9";
 
 // ---------------------------------------------------------------- 日志
 
@@ -3351,7 +3351,6 @@ static UIWindow *CDTKeyWindow(void) {
 static UIView *CDTCapsuleView = nil;
 static __weak UIViewController *CDTCapsuleHostVC = nil;
 static BOOL CDTSettingsDetected = NO;
-static NSInteger CDTSettingsMissCount = 0;
 static NSString *CDTLastDetectSignature = nil;
 
 static UIView *CDTMakeCapsuleView(void) {
@@ -3565,14 +3564,23 @@ static void CDTSettingsWatcherTick(void) {
     }
 
     if (!detected) {
-        CDTSettingsMissCount++;
-        if (CDTSettingsDetected && CDTSettingsMissCount >= 2) {
+        // 0.4.9 粘性（真机 01:16:17/01:17:14：滑动后标题滚出、score 掉到 1，
+        // 胶囊被移除）：同一 presented host 挂上后不因 score 掉移除，
+        // 子页 UINavigationController 覆盖时 host 仍在 presented 链里也保留；
+        // 只在 host 消失/被 dismiss（不在链里或 view 离窗）时移除。
+        if (CDTCapsuleView && CDTCapsuleHostVC) {
+            BOOL hostAlive = NO;
+            UIViewController *chain = CDTKeyWindow().rootViewController;
+            while (chain) {
+                if (chain == CDTCapsuleHostVC) { hostAlive = YES; break; }
+                chain = chain.presentedViewController;
+            }
+            if (hostAlive && CDTCapsuleHostVC.view.window) return;
             CDTSettingsDetected = NO;
-            CDTRemoveCapsule(@"离开设置页");
+            CDTRemoveCapsule(@"host 已 dismiss");
         }
         return;
     }
-    CDTSettingsMissCount = 0;
     CDTSettingsDetected = YES;
 
     UIView *hostView = candidate.view;
