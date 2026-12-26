@@ -1,4 +1,4 @@
-// CodaDurationTweak — 波2：NCBL 上报 + QQ 身份修复 + 日志降噪
+// CodaDurationTweak — 波3：NCBL + QQ 双平台时长上报 + 同步开关 + 简易日志
 //
 // 目标：给 Coda 注入后实现 Cyanic 同款网易云 NCBL + QQ 听歌时长上报（一期同平台双报）。
 //   1. swizzle -[MPNowPlayingInfoCenter setNowPlayingInfo:] 拿切歌/播放/暂停边沿；
@@ -6,9 +6,12 @@
 //   3. 读 Keychain music.savedAccounts.v1，凭证现读现用，日志绝不记录凭证值；
 //   4. 双指长按（0.8s）任意页面打开状态/日志页（设置页为 SwiftUI hosting
 //      controller，类名/标题/无障碍标签判定均不可靠，改手势入口）；
-//   5. 网易云曲目走 NCBL `_plv`/`_pld` 上报（线缆层移植 Cyanic NeteaseNCBL.swift，
+//   5. 网易云曲目走 NCBL `_plv`/`_pld` 上报，QQ 曲目走 imusic_tj 上报
+//      （线缆层移植 Cyanic NeteaseNCBL.swift / QQDurationReporter.swift 上报子集，
 //      段会计口径同 Cyanic：暂停/切歌结算、误触 <5s 不报、每日 24h 上限、
-//      失败进待补队列落盘补发）。QQ 上报波3，本波只修身份解析。
+//      发送前失败进待补队列落盘补发，可能已达服务端者永不重发）；
+//   6. 日志页双开关（网易云/QQ 时长同步，默认开，关则不结算不上报、待补保留）
+//      与简易日志模式（默认简易，只显 boot/同步/上报结果/待补）。
 //
 // 设计依据（Coda 0.1.7 源码核查 + 波1 真机日志）：
 //   - PlayerService 纯 Swift 无 @objc，不直 hook；
@@ -30,8 +33,10 @@
 #import <Security/Security.h>
 #import <objc/runtime.h>
 #import <os/log.h>
+#import <CommonCrypto/CommonCrypto.h>
+#import <CommonCrypto/CommonDigest.h>
 
-static NSString *const CDTVersion = @"0.2.0-wave2";
+static NSString *const CDTVersion = @"0.3.0-wave3";
 
 // ---------------------------------------------------------------- 日志
 
@@ -52,6 +57,15 @@ static NSString *CDTLogDirectory(void) {
 static NSString *CDTLogPath(void) {
     return [CDTLogDirectory() stringByAppendingPathComponent:@"log.txt"];
 }
+
+// 同步开关与简易日志（NSUserDefaults 持久化，默认开/简易）。
+static BOOL CDTBoolDefault(NSString *key, BOOL fallback) {
+    id value = [NSUserDefaults.standardUserDefaults objectForKey:key];
+    return value ? [value boolValue] : fallback;
+}
+static BOOL CDTNetEaseSyncEnabled(void) { return CDTBoolDefault(@"cdt.neteaseSync", YES); }
+static BOOL CDTQQSyncEnabled(void) { return CDTBoolDefault(@"cdt.qqSync", YES); }
+static BOOL CDTSimpleLogEnabled(void) { return CDTBoolDefault(@"cdt.simpleLog", YES); }
 
 static void CDTLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void CDTLog(NSString *format, ...) {
@@ -394,6 +408,13 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 @property (nonatomic, strong) NSString *lastNPKey;         // nowPlaying 去重键
 @property (nonatomic, strong) NSString *lastNCBLResult;
 @property (nonatomic, assign) BOOL flushingPending;
+// QQ 身份与上报状态（mid/mediaMid/songId 来自 pluginData，波2 真机实证）
+@property (nonatomic, strong) NSString *qqMid;
+@property (nonatomic, strong) NSString *qqMediaMid;
+@property (nonatomic, assign) long long qqSongID;
+@property (nonatomic, assign) BOOL qqReportedAny; // 本曲已结算过段（首段回写最近播放）
+@property (nonatomic, strong) NSString *lastQQResult;
+@property (nonatomic, assign) BOOL flushingQQPending;
 + (instancetype)shared;
 - (void)start;
 - (NSString *)statusSummary;
@@ -405,6 +426,15 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (void)settleCurrentSegmentFinal:(BOOL)final completed:(BOOL)completed;
 - (void)flushPendingSegments;
 - (NSMutableArray<NSDictionary *> *)pendingSegments;
+- (void)settleQQSegmentFinal:(BOOL)final completed:(BOOL)completed;
+- (void)flushQQPendingSegments;
+- (NSMutableArray<NSDictionary *> *)qqPendingSegments;
+- (NSDictionary *)sendQQSegment:(NSDictionary *)segment;
+- (NSDictionary *)qqHTTP:(NSURLRequest *)request;
+- (NSString *)qqPersisted:(NSString *)key generator:(NSString * (^)(void))generator;
+- (NSString *)randomHex:(NSUInteger)byteCount uppercase:(BOOL)uppercase;
+- (NSString *)persistedSyntheticValueForKey:(NSString *)key generator:(NSString * (^)(void))generator;
+- (NSString *)dailyDateKey;
 - (void)pollStateFile;
 - (void)nowPlayingInfoChanged:(NSDictionary *)info;
 @end
@@ -420,14 +450,18 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 
 - (NSString *)statusSummary {
     return [NSString stringWithFormat:
-        @"版本 %@\n当前歌曲：%@ — %@\n平台：%@（%@）\n时长 %.0fs，状态文件进度 %.0fs\n播放中：%@\nNCBL：待补 %lu 段，最近结果 %@\n凭证枚举：\n%@",
+        @"版本 %@\n当前歌曲：%@ — %@\n平台：%@（%@）\n时长 %.0fs，状态文件进度 %.0fs\n播放中：%@\n网易云同步：%@，NCBL 待补 %lu 段，最近结果 %@\nQQ 同步：%@，QQ 待补 %lu 段，最近结果 %@\n凭证枚举：\n%@",
         CDTVersion,
         self.trackName ?: @"（无）", self.artistName ?: @"",
         self.platform ?: @"（未知）", self.identityKey ?: @"（无）",
         self.duration, self.stateProgress,
         self.playing ? @"是" : @"否",
+        CDTNetEaseSyncEnabled() ? @"开" : @"关",
         (unsigned long)[self pendingSegments].count,
         self.lastNCBLResult ?: @"（暂无）",
+        CDTQQSyncEnabled() ? @"开" : @"关",
+        (unsigned long)[self qqPendingSegments].count,
+        self.lastQQResult ?: @"（暂无）",
         self.credentialSummary.count ? [self.credentialSummary componentsJoinedByString:@"\n"] : @"（未枚举到）"];
 }
 
@@ -554,6 +588,8 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
     NSString *qqMediaMid = [self stringValue:platformSong[@"qqMediaMid"]]
         ?: [self stringValue:pluginData[@"qqMediaMid"]]
         ?: [self stringValue:pluginData[@"mediaMid"]];
+    NSString *qqMid = [platform isEqualToString:@"qq"] ? [self stringValue:handle] : nil;
+    long long qqSongID = [[self stringValue:pluginData[@"qqSongId"]] longLongValue];
 
     BOOL changed = ![identity isEqualToString:self.identityKey];
     if (changed && self.identityKey) {
@@ -571,6 +607,10 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
     self.artistName = [artists componentsJoinedByString:@" / "];
     if (dt) self.duration = dt.doubleValue / 1000.0;
     if (changed) {
+        self.qqMid = qqMid;
+        self.qqMediaMid = qqMediaMid;
+        self.qqSongID = qqSongID;
+        self.qqReportedAny = NO;
         self.neteaseTrackID = neteaseTrackID;
         self.neteaseAlbumID = albumID;
         self.trackFee = fee;
@@ -591,6 +631,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
         self.accumulatedSeconds = 0;
         self.reportedSeconds = 0;
         self.startReported = NO;
+        self.qqReportedAny = NO;
         self.sessionClosed = NO;
         self.anchorUptime = self.playing ? NSProcessInfo.processInfo.systemUptime : 0;
         CDTLog(@"[state] 单曲循环重播 %@ id=%@", name, identity);
@@ -724,6 +765,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 // 与 Cyanic 一致：传输失败可能已落服务端，_pld 仍照发）。
 - (void)maybeReportStart {
     if (!self.playing || self.startReported || self.sessionClosed) return;
+    if (!CDTNetEaseSyncEnabled()) return;
     if (![self.platform isEqualToString:@"netease"] || self.neteaseTrackID <= 0) return;
     self.startReported = YES;
     NSDictionary *song = [self currentSongPayload];
@@ -752,6 +794,14 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (void)settleCurrentSegmentFinal:(BOOL)final completed:(BOOL)completed {
     [self accumulateListening];
     if (self.sessionClosed) return;
+    if ([self.platform isEqualToString:@"qq"]) {
+        [self settleQQSegmentFinal:final completed:completed];
+        return;
+    }
+    if (!CDTNetEaseSyncEnabled()) { // 关同步：不结算不上报，已入队待补保留
+        if (final) self.sessionClosed = YES;
+        return;
+    }
     if (![self.platform isEqualToString:@"netease"] || self.neteaseTrackID <= 0) {
         if (final) self.sessionClosed = YES;
         return;
@@ -841,6 +891,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 // 串行补发：成功出队并计入今日额度；失败停在本段，下次触发再试
 // （结算/boot/回前台触发），不盲目连环重试。
 - (void)flushPendingSegments {
+    if (!CDTNetEaseSyncEnabled()) return; // 关同步暂停补发，待补保留
     if (self.flushingPending) return;
     NSMutableArray<NSDictionary *> *segments = [self pendingSegments];
     if (!segments.count) return;
@@ -1112,6 +1163,902 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
     [task resume];
 }
 
+#pragma mark - QQ 段会计与待补队列（移植 Cyanic QQDurationReporter 上报子集）
+//
+// 口径与 NCBL 段会计一致（暂停结算增量、切歌结算余量、interrupt <5s 不报、
+// 曲长封顶、每日 24h 上限）。发送链：凭证现读 → QIMEI 设备引导 → 会话过期
+// 探针 → GetSession → 身份解析（mid→数字 songId/mediaMid）→ vkey 补取 →
+// imusic_tj XML 上报 → 首段回写最近播放。不可重发原则同 Cyanic：只有发送前
+// 失败（凭证不可用/探针过期/GetSession/身份解析）进待补；可能已达服务端
+// （rejected/uncertain/accepted）与无 vkey（skipped）终局丢弃。attempted 先
+// 落盘后发送，进程发送中死亡的段重启直接丢弃。插件不能强制续期：探针过期
+// 拦住入待补，等宿主续期后补发（与 Cyanic 唯一能力差）。
+
+- (NSString *)qqPendingPath {
+    return [CDTLogDirectory() stringByAppendingPathComponent:@"pending-qq.json"];
+}
+
+- (NSMutableArray<NSDictionary *> *)qqPendingSegments {
+    NSData *data = [NSData dataWithContentsOfFile:[self qqPendingPath]];
+    if (!data.length) return [NSMutableArray array];
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![parsed isKindOfClass:[NSArray class]]) return [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *segments = [NSMutableArray array];
+    for (id entry in (NSArray *)parsed) {
+        if ([entry isKindOfClass:[NSDictionary class]]) [segments addObject:entry];
+    }
+    return segments;
+}
+
+- (void)saveQQPendingSegments:(NSArray<NSDictionary *> *)segments {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:segments options:0 error:nil];
+    [data writeToFile:[self qqPendingPath] atomically:YES];
+}
+
+- (NSInteger)qqDailyReportedSeconds {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (![[defaults stringForKey:@"cdt.qqDailyDate"] isEqualToString:[self dailyDateKey]]) return 0;
+    return [defaults integerForKey:@"cdt.qqDailySeconds"];
+}
+
+- (void)addQQDailyReportedSeconds:(NSInteger)seconds {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:[self dailyDateKey] forKey:@"cdt.qqDailyDate"];
+    [defaults setInteger:[self qqDailyReportedSeconds] + seconds forKey:@"cdt.qqDailySeconds"];
+}
+
+- (void)settleQQSegmentFinal:(BOOL)final completed:(BOOL)completed {
+    if (!CDTQQSyncEnabled()) { // 关同步：不结算不上报，已入队待补保留
+        if (final) self.sessionClosed = YES;
+        return;
+    }
+    if (!self.qqMid.length) {
+        if (final) self.sessionClosed = YES;
+        return;
+    }
+    NSInteger cap = self.duration > 0 ? (NSInteger)llround(self.duration) : NSIntegerMax;
+    NSInteger cappedPlayed = MIN((NSInteger)self.accumulatedSeconds, cap);
+    NSInteger segment = cappedPlayed - self.reportedSeconds;
+    NSInteger minimum = completed ? 1 : 5;
+    if (segment < minimum || cappedPlayed >= 3 * 3600) {
+        if (final) self.sessionClosed = YES;
+        return;
+    }
+    NSInteger allowance = 24 * 3600 - [self qqDailyReportedSeconds];
+    if (allowance <= 0) {
+        CDTLog(@"[qq] 今日上报已达 24 小时上限，跳过本段 mid=%@ segment=%ld",
+               self.qqMid, (long)segment);
+        self.reportedSeconds += segment;
+        if (final) self.sessionClosed = YES;
+        return;
+    }
+    NSInteger reportSegment = MIN(segment, allowance);
+    NSMutableDictionary *pending = [@{
+        @"songMid": self.qqMid,
+        @"mediaMid": self.qqMediaMid ?: @"",
+        @"songID": @(self.qqSongID),
+        @"title": self.trackName ?: @"",
+        @"artists": self.artistName ?: @"",
+        @"durationMS": @(MAX(0, (NSInteger)llround(self.duration * 1000))),
+        @"seconds": @(reportSegment),
+        @"interrupted": @(!completed),
+        @"first": @(!self.qqReportedAny),
+        @"queuedAt": @((long long)NSDate.date.timeIntervalSince1970),
+        @"attemptCount": @0,
+        @"nextAttemptAt": @0,
+        @"attempted": @NO,
+    } mutableCopy];
+    NSMutableArray<NSDictionary *> *segments = [self qqPendingSegments];
+    [segments addObject:pending];
+    if (segments.count > 100) {
+        [segments removeObjectsInRange:NSMakeRange(0, segments.count - 100)];
+    }
+    [self saveQQPendingSegments:segments];
+    CDTLog(@"[qq] 结算入队 mid=%@ 本段=%lds 此前已报=%lds 曲长=%.0fs %@ 待补 %lu 段",
+           self.qqMid, (long)reportSegment, (long)self.reportedSeconds,
+           self.duration, completed ? @"playend" : @"interrupt",
+           (unsigned long)segments.count);
+    self.qqReportedAny = YES;
+    self.reportedSeconds += segment;
+    if (final) self.sessionClosed = YES;
+    [self flushQQPendingSegments];
+}
+
+// 串行补发（专用队列同步跑发送链）：每轮最多尝试到期前 3 段；
+// attempted 先落盘，发送后按结果出队或退避重入队（60s 起翻倍封顶 30min）。
+- (void)flushQQPendingSegments {
+    if (!CDTQQSyncEnabled()) return; // 关同步暂停补发，待补保留
+    if (self.flushingQQPending) return;
+    self.flushingQQPending = YES;
+    static dispatch_queue_t qqQueue;
+    static dispatch_once_t qqOnce;
+    dispatch_once(&qqOnce, ^{
+        qqQueue = dispatch_queue_create("wow.caicai.coda.durationtweak.qq", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(qqQueue, ^{
+        // 清理：attempted（发送中死亡）与超 7 天的段直接丢弃永不重发。
+        NSMutableArray<NSDictionary *> *segments = [self qqPendingSegments];
+        long long now = (long long)NSDate.date.timeIntervalSince1970;
+        NSMutableArray<NSDictionary *> *kept = [NSMutableArray array];
+        for (NSDictionary *segment in segments) {
+            if ([segment[@"attempted"] boolValue]) continue;
+            if (now - [segment[@"queuedAt"] longLongValue] > 7 * 24 * 3600) continue;
+            [kept addObject:segment];
+        }
+        if (kept.count != segments.count) [self saveQQPendingSegments:kept];
+        NSInteger tried = 0;
+        while (tried < 3) {
+            if (!CDTQQSyncEnabled()) break;
+            segments = [self qqPendingSegments];
+            NSInteger index = -1;
+            for (NSInteger i = 0; i < (NSInteger)segments.count; i++) {
+                if ([segments[i][@"nextAttemptAt"] longLongValue] <= now) { index = i; break; }
+            }
+            if (index < 0) break;
+            NSMutableDictionary *segment = [segments[index] mutableCopy];
+            segment[@"attempted"] = @YES;
+            segments[index] = segment;
+            [self saveQQPendingSegments:segments]; // 先落盘后发送
+            tried++;
+            NSDictionary *result = [self sendQQSegment:segment];
+            NSInteger outcome = [result[@"outcome"] integerValue];
+            NSString *reason = result[@"reason"] ?: @"";
+            segments = [self qqPendingSegments];
+            // 按 queuedAt+songMid+seconds 定位本段（队列可能被新结算追加）
+            NSInteger found = -1;
+            for (NSInteger i = 0; i < (NSInteger)segments.count; i++) {
+                NSDictionary *candidate = segments[i];
+                if ([candidate[@"attempted"] boolValue]
+                    && [candidate[@"queuedAt"] longLongValue] == [segment[@"queuedAt"] longLongValue]
+                    && [candidate[@"songMid"] isEqual:segment[@"songMid"]]
+                    && [candidate[@"seconds"] integerValue] == [segment[@"seconds"] integerValue]) {
+                    found = i;
+                    break;
+                }
+            }
+            if (outcome == 1) { // preSendFailed：退避重入队
+                NSInteger attempts = [segment[@"attemptCount"] integerValue] + 1;
+                NSInteger delay = MIN(60 * (1 << MIN(attempts - 1, 5)), 1800);
+                segment[@"attempted"] = @NO;
+                segment[@"attemptCount"] = @(attempts);
+                segment[@"nextAttemptAt"] = @(now + delay);
+                segment[@"queuedAt"] = @(now);
+                if (found >= 0) segments[found] = segment;
+                [self saveQQPendingSegments:segments];
+                CDTLog(@"[qq] 发送前失败留队 mid=%@ seconds=%@ 原因=%@ 待补剩 %lu，%lds 后重试",
+                       segment[@"songMid"], segment[@"seconds"], reason,
+                       (unsigned long)segments.count, (long)delay);
+                self.lastQQResult = [NSString stringWithFormat:@"待补：%@", reason];
+                break; // 本轮停，下次触发再试
+            }
+            if (found >= 0) [segments removeObjectAtIndex:found];
+            [self saveQQPendingSegments:segments];
+            if (outcome == 0) {
+                CDTLog(@"[qq] 已入账确认 mid=%@ seconds=%@ 待补剩 %lu",
+                       segment[@"songMid"], segment[@"seconds"], (unsigned long)segments.count);
+                self.lastQQResult = [NSString stringWithFormat:@"已入账 %@s", segment[@"seconds"]];
+            } else {
+                CDTLog(@"[qq] 终局丢弃 mid=%@ seconds=%@ 原因=%@ 待补剩 %lu",
+                       segment[@"songMid"], segment[@"seconds"], reason,
+                       (unsigned long)segments.count);
+                self.lastQQResult = [NSString stringWithFormat:@"丢弃：%@", reason];
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ self.flushingQQPending = NO; });
+    });
+}
+
+#pragma mark - QQ 凭证派生（移植 credentials()，值只进请求不进日志）
+
+- (NSString *)qqUsableID:(NSString *)value {
+    NSString *trimmed = [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (!trimmed.length) return nil;
+    if ([trimmed hasPrefix:@"o"]) trimmed = [trimmed substringFromIndex:1];
+    if (!trimmed.length) return nil;
+    for (NSUInteger i = 0; i < trimmed.length; i++) {
+        unichar c = [trimmed characterAtIndex:i];
+        if (c < '0' || c > '9') return nil;
+    }
+    while (trimmed.length > 1 && [trimmed hasPrefix:@"0"]) trimmed = [trimmed substringFromIndex:1];
+    return [trimmed isEqualToString:@"0"] ? nil : trimmed;
+}
+
+- (NSString *)qqFirstValue:(NSDictionary<NSString *, NSString *> *)map keys:(NSArray<NSString *> *)keys {
+    for (NSString *key in keys) {
+        NSString *value = map[key];
+        if (value.length) return value;
+    }
+    return nil;
+}
+
+// 现读 Keychain qq 凭证并派生 musicID/authst/loginKey/gtkKey/loginType/cookie。
+- (NSDictionary *)qqCredentials {
+    NSDictionary<NSString *, NSString *> *raw = [self credentialsForProvider:@"qq"];
+    if (!raw.count) return nil;
+    NSMutableDictionary<NSString *, NSString *> *map = [NSMutableDictionary dictionary];
+    for (NSString *key in raw) {
+        map[key.lowercaseString] = [raw[key] stringByTrimmingCharactersInSet:
+                                    NSCharacterSet.whitespaceCharacterSet];
+    }
+    NSString *musicID = nil;
+    for (NSString *key in @[@"str_musicid", @"qqmusic_uin", @"uin", @"wxuin",
+                            @"pt2gguin", @"p_uin", @"loginuin"]) {
+        musicID = [self qqUsableID:map[key]];
+        if (musicID) break;
+    }
+    NSString *authst = [self qqFirstValue:map keys:@[@"musickey", @"qqmusic_key", @"qm_keyst",
+                                                     @"music_key", @"wxskey", @"wx_skey"]];
+    if (!musicID || !authst) return nil;
+    NSString *loginKey = [self qqFirstValue:map keys:@[@"qm_keyst", @"qqmusic_key", @"music_key",
+                                                       @"wxskey", @"musickey", @"p_skey"]] ?: authst;
+    NSString *gtkKey = [self qqFirstValue:map keys:@[@"qqmusic_key", @"qm_keyst", @"wxskey",
+                                                     @"p_skey", @"skey"]] ?: @"";
+    BOOL wechat = [self qqUsableID:map[@"wxuin"]] != nil || map[@"wxopenid"].length > 0;
+    NSInteger loginType = map[@"music_login_type"].integerValue;
+    if (!loginType) loginType = map[@"tmelogintype"].integerValue;
+    if (!loginType) loginType = wechat ? 1 : 2;
+    NSMutableArray<NSString *> *pairs = [NSMutableArray array];
+    if (![self qqUsableID:map[@"uin"]] && map[@"wxuin"].length) {
+        [pairs addObject:[NSString stringWithFormat:@"uin=%@", map[@"wxuin"]]];
+    }
+    for (NSString *key in @[@"uin", @"wxuin", @"p_uin", @"wxopenid", @"qm_keyst", @"qqmusic_key",
+                            @"music_key", @"wxskey", @"wx_skey", @"musickey", @"p_skey", @"skey",
+                            @"pt4_token", @"str_musicid"]) {
+        if (map[key].length) [pairs addObject:[NSString stringWithFormat:@"%@=%@", key, map[key]]];
+    }
+    [pairs addObject:[NSString stringWithFormat:@"tmeLoginType=%ld", (long)loginType]];
+    return @{
+        @"musicID": musicID, @"authst": authst, @"loginKey": loginKey,
+        @"gtkKey": gtkKey, @"loginType": @(loginType),
+        @"cookie": [pairs componentsJoinedByString:@"; "],
+    };
+}
+
+#pragma mark - QQ 设备身份与 QIMEI 引导
+
+- (NSString *)qqPersisted:(NSString *)key generator:(NSString * (^)(void))generator {
+    return [self persistedSyntheticValueForKey:[@"cdt.qq." stringByAppendingString:key]
+                                     generator:generator];
+}
+
+- (NSString *)qqOpenUDID {
+    return [self qqPersisted:@"openUDID" generator:^NSString *{
+        return [NSUUID.UUID.UUIDString.lowercaseString stringByReplacingOccurrencesOfString:@"-" withString:@""];
+    }];
+}
+- (NSString *)qqAndroidID {
+    return [self qqPersisted:@"androidID" generator:^NSString *{ return [self randomHex:8 uppercase:NO]; }];
+}
+- (NSString *)qqGUID {
+    return [self qqPersisted:@"guid" generator:^NSString *{
+        return [NSString stringWithFormat:@"%u", 100000000 + arc4random_uniform(900000000)];
+    }];
+}
+- (NSString *)qqROM {
+    return [self qqPersisted:@"rom" generator:^NSString *{
+        return [NSString stringWithFormat:@"xiaomi/iarim/sagit:10/eomam.200122.001/%u:user/release-keys",
+                1000000 + arc4random_uniform(9000000)];
+    }];
+}
+- (NSString *)qqQIMEI {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults doubleForKey:@"cdt.qq.qimeiExpiry"] > NSDate.date.timeIntervalSince1970) {
+        return [defaults stringForKey:@"cdt.qq.qimei"] ?: @"";
+    }
+    return @"";
+}
+- (NSString *)qqQIMEI36 {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults doubleForKey:@"cdt.qq.qimeiExpiry"] > NSDate.date.timeIntervalSince1970) {
+        return [defaults stringForKey:@"cdt.qq.qimei36"] ?: @"";
+    }
+    return @"";
+}
+
+- (NSString *)qqMD5Hex:(NSString *)input uppercase:(BOOL)uppercase {
+    NSData *data = [input dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_MD5_DIGEST_LENGTH];
+    CC_MD5(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) {
+        [hex appendFormat:uppercase ? @"%02X" : @"%02x", digest[i]];
+    }
+    return hex;
+}
+
+// QIMEI 获取失败不阻断上报（comm 中为空串降级，同 Cyanic）。
+- (void)qqEnsureQIMEI {
+    if ([self qqQIMEI].length) return;
+    NSString *appKey = @"0AND0HD6FE4HY80F";
+    NSString *key = [self randomHex:8 uppercase:NO];
+    NSString *nonce = [self randomHex:8 uppercase:NO];
+    long long ts = (long long)NSDate.date.timeIntervalSince1970;
+    NSString *imei = [self qqPersisted:@"imei" generator:^NSString *{
+        NSMutableString *digits = [NSMutableString string];
+        for (int i = 0; i < 15; i++) [digits appendFormat:@"%u", arc4random_uniform(10)];
+        return digits;
+    }];
+    NSString *kernel = [self qqPersisted:@"kernel" generator:^NSString *{
+        return [NSString stringWithFormat:@"Linux 5.4.0-54-generic-%@ (android-build@google.com)",
+                [self randomHex:4 uppercase:NO]];
+    }];
+    NSDateFormatter *utc = [[NSDateFormatter alloc] init];
+    utc.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+    utc.timeZone = [NSTimeZone timeZoneWithName:@"UTC"];
+    utc.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    NSString *uptimes = [utc stringFromDate:[NSDate dateWithTimeIntervalSinceNow:-arc4random_uniform(14400)]];
+    NSDictionary *reserved = @{
+        @"harmony": @"0", @"clone": @"0", @"containe": @"",
+        @"oz": @"UhYmelwouA+V2nPWbOvLTgN2/m8jwGB+yUB5v9tysQg=",
+        @"oo": @"Xecjt+9S1+f8Pz2VLSxgpw==", @"kelong": @"0", @"uptimes": uptimes,
+        @"multiUser": @"0", @"bod": @"Xiaomi", @"dv": @"sagit", @"firstLevel": @"",
+        @"manufact": @"Xiaomi", @"name": @"MI 6", @"host": @"se.infra", @"kernel": kernel,
+    };
+    NSString *reservedJSON = [[NSString alloc] initWithData:
+        [NSJSONSerialization dataWithJSONObject:reserved options:0 error:nil]
+        encoding:NSUTF8StringEncoding];
+    NSDateFormatter *month = [[NSDateFormatter alloc] init];
+    month.dateFormat = @"yyyy-MM";
+    month.timeZone = [NSTimeZone timeZoneWithName:@"UTC"];
+    month.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    NSString *monthPrefix = [month stringFromDate:[NSDate date]];
+    NSMutableString *beacon = [NSMutableString string];
+    NSSet *dated = [NSSet setWithArray:@[@1, @2, @13, @14, @17, @18, @21, @22,
+                                         @25, @26, @29, @30, @33, @34, @37, @38]];
+    for (int i = 1; i <= 40; i++) {
+        NSString *value;
+        if (i == 3) value = @"0000000000000000";
+        else if (i == 4) value = [[self randomHex:8 uppercase:NO]
+                                  stringByReplacingOccurrencesOfString:@"0" withString:@"1"];
+        else if ([dated containsObject:@(i)]) {
+            value = [NSString stringWithFormat:@"%@-01%06u.%09u", monthPrefix,
+                     arc4random_uniform(1000000), arc4random_uniform(1000000000)];
+        } else value = [NSString stringWithFormat:@"%u", arc4random_uniform(10000)];
+        [beacon appendFormat:@"k%d:%@;", i, value];
+    }
+    NSDictionary *payload = @{
+        @"androidId": [self qqAndroidID], @"platformId": @1, @"appKey": appKey,
+        @"appVersion": @"14.9.0.8", @"beaconIdSrc": beacon, @"brand": @"Xiaomi",
+        @"channelId": @"10003505", @"cid": @"", @"imei": imei, @"imsi": @"", @"mac": @"",
+        @"model": @"MI 6", @"networkType": @"unknown", @"oaid": @"",
+        @"osVersion": @"Android 10,level 29", @"qimei": @"", @"qimei36": @"",
+        @"sdkVersion": @"1.2.13.6", @"targetSdkVersion": @"33", @"audit": @"",
+        @"userId": @"{}", @"packageId": @"com.tencent.qqmusic", @"deviceType": @"Phone",
+        @"sdkName": @"", @"reserved": reservedJSON ?: @"{}",
+    };
+    NSData *payloadData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    NSData *keyData = [key dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableData *cipher = [NSMutableData dataWithLength:payloadData.length + kCCBlockSizeAES128];
+    size_t moved = 0;
+    CCCryptorStatus cryptStatus = CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding,
+        keyData.bytes, kCCKeySizeAES128, keyData.bytes,
+        payloadData.bytes, payloadData.length, cipher.mutableBytes, cipher.length, &moved);
+    if (cryptStatus != kCCSuccess) return;
+    cipher.length = moved;
+    NSString *params = [cipher base64EncodedStringWithOptions:0];
+    // RSA-PKCS1v1.5 包裹 key（公钥为 Cyanic 写死 DER）
+    NSData *pubDER = [[NSData alloc] initWithBase64EncodedString:
+        @"MIGJAoGBAMQjGDCi61/CgnFwZB552A/sUb2poi5LSrN9HyBaSuRNkozaJYefZqNCkFFmMxKhJ/r4oka9qvY5GEF+kNfJW1kIqmotD4UuSmdwKUpUisHC/o8fJS+4JvSshquaAOfOR9ACpW58S1HriJrMYMpq28n3LoH00xsd10ZIBSZFMKsdAgMBAAE="
+        options:0];
+    NSDictionary *keyAttrs = @{
+        (__bridge id)kSecAttrKeyType: (__bridge id)kSecAttrKeyTypeRSA,
+        (__bridge id)kSecAttrKeyClass: (__bridge id)kSecAttrKeyClassPublic,
+        (__bridge id)kSecAttrKeySizeInBits: @1024,
+    };
+    SecKeyRef pubKey = SecKeyCreateWithData((__bridge CFDataRef)pubDER,
+                                            (__bridge CFDictionaryRef)keyAttrs, NULL);
+    if (!pubKey) return;
+    size_t wrappedLength = SecKeyGetBlockSize(pubKey);
+    NSMutableData *wrapped = [NSMutableData dataWithLength:wrappedLength];
+    OSStatus rsaStatus = SecKeyEncrypt(pubKey, kSecPaddingPKCS1,
+                                       keyData.bytes, keyData.length,
+                                       wrapped.mutableBytes, &wrappedLength);
+    CFRelease(pubKey);
+    if (rsaStatus != errSecSuccess) return;
+    wrapped.length = wrappedLength;
+    NSString *wrappedKey = [wrapped base64EncodedStringWithOptions:0];
+    NSString *extra = @"{\"appKey\":\"0AND0HD6FE4HY80F\"}";
+    NSString *sign = [self qqMD5Hex:[NSString stringWithFormat:@"%@%@%lld%@ZdJqM15EeO2zWc08%@",
+                                     wrappedKey, params, ts * 1000, nonce, extra] uppercase:NO];
+    NSDictionary *body = @{@"app": @0, @"os": @1, @"qimeiParams": @{
+        @"key": wrappedKey, @"params": params,
+        @"time": [NSString stringWithFormat:@"%lld", ts],
+        @"nonce": nonce, @"sign": sign, @"extra": extra,
+    }};
+    NSMutableURLRequest *request = [NSMutableURLRequest
+        requestWithURL:[NSURL URLWithString:@"https://api.tencentmusic.com/tme/trpc/proxy"]];
+    request.HTTPMethod = @"POST";
+    request.timeoutInterval = 20;
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"GetQimei" forHTTPHeaderField:@"method"];
+    [request setValue:@"trpc.tme_datasvr.qimeiproxy.QimeiProxy" forHTTPHeaderField:@"service"];
+    [request setValue:@"qimei_qq_android" forHTTPHeaderField:@"appid"];
+    [request setValue:@"QQMusic" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:[NSString stringWithFormat:@"%lld", ts] forHTTPHeaderField:@"timestamp"];
+    [request setValue:[self qqMD5Hex:[NSString stringWithFormat:
+        @"qimei_qq_androidpzAuCmaFAaFaHrdakPjLIEqKrGnSOOvH%lld", ts] uppercase:NO]
+        forHTTPHeaderField:@"sign"];
+    request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    NSDictionary *response = [self qqHTTP:request];
+    if ([response[@"status"] integerValue] != 200) return;
+    id root = [NSJSONSerialization JSONObjectWithData:response[@"data"] options:0 error:nil];
+    if (![root isKindOfClass:[NSDictionary class]]) return;
+    id dataNode = ((NSDictionary *)root)[@"data"];
+    if ([dataNode isKindOfClass:[NSString class]]) {
+        dataNode = [NSJSONSerialization JSONObjectWithData:
+            [(NSString *)dataNode dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    }
+    if ([dataNode isKindOfClass:[NSDictionary class]]
+        && [((NSDictionary *)dataNode)[@"data"] isKindOfClass:[NSDictionary class]]) {
+        dataNode = ((NSDictionary *)dataNode)[@"data"];
+    }
+    if (![dataNode isKindOfClass:[NSDictionary class]]) return;
+    NSString *q16 = [self stringValue:((NSDictionary *)dataNode)[@"q16"]];
+    NSString *q36 = [self stringValue:((NSDictionary *)dataNode)[@"q36"]];
+    if (!q16.length || !q36.length) return;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:q16 forKey:@"cdt.qq.qimei"];
+    [defaults setObject:q36 forKey:@"cdt.qq.qimei36"];
+    [defaults setDouble:NSDate.date.timeIntervalSince1970 + 86400 forKey:@"cdt.qq.qimeiExpiry"];
+    CDTLog(@"[qq] QIMEI 设备引导完成");
+}
+
+#pragma mark - QQ HTTP / musicu 通道（同步跑在 QQ 串行队列）
+
+- (NSDictionary *)qqHTTP:(NSURLRequest *)request {
+    __block NSData *resultData = nil;
+    __block NSInteger status = 0;
+    __block NSError *resultError = nil;
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            resultData = data;
+            status = [(NSHTTPURLResponse *)response statusCode];
+            resultError = error;
+            dispatch_semaphore_signal(semaphore);
+        }];
+    [task resume];
+    dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 35 * NSEC_PER_SEC));
+    NSMutableDictionary *result = [@{@"status": @(status)} mutableCopy];
+    if (resultData) result[@"data"] = resultData;
+    if (resultError) result[@"error"] = resultError.localizedDescription ?: @"网络错误";
+    return result;
+}
+
+- (NSMutableDictionary *)qqDeviceComm {
+    NSMutableDictionary *comm = [@{
+        @"ct": @11, @"cv": @14090008, @"v": @14090008, @"chid": @"10003505",
+        @"tmeAppID": @"qqmusic", @"QIMEI": [self qqQIMEI], @"QIMEI36": [self qqQIMEI36],
+        @"OpenUDID": [self qqOpenUDID], @"udid": [self qqOpenUDID], @"OpenUDID2": [self qqOpenUDID],
+        @"aid": [self qqAndroidID], @"os_ver": @"10", @"phonetype": @"MI 6",
+        @"devicelevel": @29, @"newdevicelevel": @29, @"rom": [self qqROM],
+    } mutableCopy];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *uid = [defaults stringForKey:@"cdt.qq.sessionUID"];
+    NSString *sid = [defaults stringForKey:@"cdt.qq.sessionSID"];
+    if (uid.length) comm[@"uid"] = uid;
+    if (sid.length) comm[@"sid"] = sid;
+    return comm;
+}
+
+// 返回 @{data:字典} 或 @{code:数字, reason:字符串}。
+- (NSDictionary *)qqMusicu:(NSString *)module method:(NSString *)method
+                     param:(NSDictionary *)param credentials:(NSDictionary *)cred
+               includeAuth:(BOOL)includeAuth {
+    NSMutableDictionary *comm = [self qqDeviceComm];
+    if (includeAuth && cred) {
+        comm[@"qq"] = cred[@"musicID"];
+        comm[@"authst"] = cred[@"authst"];
+        comm[@"tmeLoginType"] = cred[@"loginType"];
+    }
+    NSDictionary *body = @{@"comm": comm, @"req_0": @{
+        @"module": module, @"method": method, @"param": param ?: @{},
+    }};
+    NSMutableURLRequest *request = [NSMutableURLRequest
+        requestWithURL:[NSURL URLWithString:@"https://u.y.qq.com/cgi-bin/musicu.fcg"]];
+    request.HTTPMethod = @"POST";
+    request.timeoutInterval = 25;
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"QQMusic 14090008(android 10)" forHTTPHeaderField:@"User-Agent"];
+    if (cred) [request setValue:cred[@"cookie"] forHTTPHeaderField:@"Cookie"];
+    request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    NSDictionary *response = [self qqHTTP:request];
+    if (response[@"error"] || ![response[@"data"] length]) {
+        return @{@"code": @-1, @"reason": response[@"error"] ?: @"无响应"};
+    }
+    id root = [NSJSONSerialization JSONObjectWithData:response[@"data"] options:0 error:nil];
+    if (![root isKindOfClass:[NSDictionary class]]) return @{@"code": @-2, @"reason": @"响应非 JSON"};
+    NSDictionary *rootDict = (NSDictionary *)root;
+    NSInteger topCode = [rootDict[@"code"] integerValue];
+    if (topCode != 0) return @{@"code": @(topCode), @"reason": @"musicu 顶层 code"};
+    NSDictionary *req = [rootDict[@"req_0"] isKindOfClass:[NSDictionary class]] ? rootDict[@"req_0"] : nil;
+    if (!req) return @{@"code": @-3, @"reason": @"缺 req_0"};
+    NSInteger code = [req[@"code"] integerValue];
+    if (code != 0) return @{@"code": @(code), @"reason": @"req_0 code"};
+    NSInteger subcode = [req[@"subcode"] integerValue];
+    if (subcode != 0) return @{@"code": @(subcode), @"reason": @"req_0 subcode"};
+    NSDictionary *data = [req[@"data"] isKindOfClass:[NSDictionary class]] ? req[@"data"] : nil;
+    if (!data) return @{@"code": @-4, @"reason": @"缺 data"};
+    return @{@"data": data};
+}
+
+- (BOOL)qqIsExpiredCode:(NSInteger)code {
+    return code == 1000 || code == 4000 || code == 104400 || code == 104401;
+}
+
+// GetSession（不带 Cookie）：当日已存 uid/sid 直接复用。
+- (NSDictionary *)qqEnsureSession:(NSDictionary *)cred {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *uid = [defaults stringForKey:@"cdt.qq.sessionUID"] ?: @"";
+    NSString *sid = [defaults stringForKey:@"cdt.qq.sessionSID"] ?: @"";
+    if (uid.length && sid.length
+        && [[defaults stringForKey:@"cdt.qq.sessionDay"] isEqualToString:[self dailyDateKey]]) {
+        return @{@"uid": uid, @"sid": sid};
+    }
+    NSDictionary *result = [self qqMusicu:@"music.getSession.session" method:@"GetSession"
+        param:@{@"uid": uid, @"vkey": @0, @"caller": uid.length ? @1 : @2}
+        credentials:nil includeAuth:NO];
+    NSDictionary *sessionData = [result[@"data"] isKindOfClass:[NSDictionary class]]
+        ? result[@"data"] : nil;
+    NSDictionary *session = [sessionData[@"session"] isKindOfClass:[NSDictionary class]]
+        ? sessionData[@"session"] : nil;
+    NSString *newUID = [self stringValue:session[@"uid"]];
+    NSString *newSID = [self stringValue:session[@"sid"]];
+    if (!newUID.length || !newSID.length) return nil;
+    [defaults setObject:newUID forKey:@"cdt.qq.sessionUID"];
+    [defaults setObject:newSID forKey:@"cdt.qq.sessionSID"];
+    [defaults setObject:[self dailyDateKey] forKey:@"cdt.qq.sessionDay"];
+    return @{@"uid": newUID, @"sid": newSID};
+}
+
+#pragma mark - QQ 身份解析与 vkey
+
+- (void)qqCacheMap:(NSString *)key mapKey:(NSString *)mapKey value:(id)value {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *map = [[defaults dictionaryForKey:key] mutableCopy] ?: [NSMutableDictionary dictionary];
+    map[mapKey] = value;
+    while (map.count > 200) [map removeObjectForKey:map.allKeys.firstObject];
+    [defaults setObject:map forKey:key];
+}
+
+// 返回 @{songID, mediaMid} 或 nil（发送前失败）。
+- (NSDictionary *)qqResolveIdentity:(NSDictionary *)segment credentials:(NSDictionary *)cred {
+    NSString *songMid = segment[@"songMid"];
+    long long songID = [segment[@"songID"] longLongValue];
+    NSString *mediaMid = segment[@"mediaMid"];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (!songID) {
+        songID = [[[defaults dictionaryForKey:@"cdt.qq.songIDs"] objectForKey:songMid] longLongValue];
+    }
+    if (!mediaMid.length) {
+        mediaMid = [[defaults dictionaryForKey:@"cdt.qq.mediaMids"] objectForKey:songMid] ?: @"";
+    }
+    if (songID > 0 && mediaMid.length) return @{@"songID": @(songID), @"mediaMid": mediaMid};
+    NSDictionary *result = [self qqMusicu:@"music.pf_song_detail_svr" method:@"get_song_detail_yqq"
+        param:@{@"song_type": @0, @"song_mid": songMid} credentials:cred includeAuth:YES];
+    NSDictionary *detailData = [result[@"data"] isKindOfClass:[NSDictionary class]]
+        ? result[@"data"] : nil;
+    NSDictionary *trackInfo = [detailData[@"track_info"] isKindOfClass:[NSDictionary class]]
+        ? detailData[@"track_info"] : nil;
+    if (trackInfo) {
+        NSString *mid = [self stringValue:trackInfo[@"mid"]];
+        if (mid.length && ![mid isEqualToString:songMid]) return nil;
+        if (!songID) songID = [trackInfo[@"id"] longLongValue];
+        if (!mediaMid.length) {
+            NSDictionary *file = [trackInfo[@"file"] isKindOfClass:[NSDictionary class]]
+                ? trackInfo[@"file"] : nil;
+            mediaMid = [self stringValue:file[@"media_mid"]]
+                ?: [self stringValue:file[@"strMediaMid"]]
+                ?: [self stringValue:file[@"mediaMid"]]
+                ?: [self stringValue:trackInfo[@"strMediaMid"]]
+                ?: [self stringValue:trackInfo[@"media_mid"]]
+                ?: [self stringValue:trackInfo[@"mediaMid"]] ?: @"";
+        }
+    }
+    if (songID <= 0) return nil;
+    [self qqCacheMap:@"cdt.qq.songIDs" mapKey:songMid value:@(songID)];
+    if (mediaMid.length) [self qqCacheMap:@"cdt.qq.mediaMids" mapKey:songMid value:mediaMid];
+    return @{@"songID": @(songID), @"mediaMid": mediaMid ?: @""};
+}
+
+- (NSString *)qqExtractVKey:(NSDictionary *)data {
+    NSArray *infos = [data[@"midurlinfo"] isKindOfClass:[NSArray class]] ? data[@"midurlinfo"] : nil;
+    for (id entry in infos) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *info = (NSDictionary *)entry;
+        NSString *vkey = [self stringValue:info[@"vkey"]];
+        if (vkey.length) return vkey;
+        NSString *purl = [self stringValue:info[@"purl"]];
+        NSRange range = [purl rangeOfString:@"vkey="];
+        if (range.location != NSNotFound) {
+            NSString *rest = [purl substringFromIndex:range.location + range.length];
+            NSString *value = [rest componentsSeparatedByString:@"&"].firstObject;
+            if (value.length) return value;
+        }
+    }
+    return nil;
+}
+
+// vkey 补取：Web 通道优先，失败走 Android musicu 兜底；无 vkey 返回 nil（段丢弃）。
+- (NSString *)qqFetchVKey:(NSString *)songMid mediaMid:(NSString *)mediaMid
+              credentials:(NSDictionary *)cred {
+    static NSMutableDictionary<NSString *, NSDictionary *> *cache;
+    static NSMutableDictionary<NSString *, NSNumber *> *cooldown;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSMutableDictionary dictionary];
+        cooldown = [NSMutableDictionary dictionary];
+    });
+    NSString *cacheKey = [NSString stringWithFormat:@"%@|%@", songMid, mediaMid];
+    NSDictionary *cached = cache[cacheKey];
+    if (cached && NSDate.date.timeIntervalSince1970 - [cached[@"at"] doubleValue] < 900) {
+        return cached[@"vkey"];
+    }
+    if ([cooldown[cacheKey] doubleValue] > NSDate.date.timeIntervalSince1970) return nil;
+    NSString *pref = mediaMid.length ? mediaMid : songMid;
+    NSMutableArray<NSString *> *filenames = [NSMutableArray array];
+    for (NSArray<NSString *> *pair in @[@[@"M500", @"mp3"], @[@"M800", @"mp3"],
+                                        @[@"C400", @"m4a"], @[@"RS02", @"mp3"]]) {
+        for (NSString *name in @[
+            [NSString stringWithFormat:@"%@%@%@.%@", pair[0], songMid, pref, pair[1]],
+            [NSString stringWithFormat:@"%@%@.%@", pair[0], pref, pair[1]],
+            [NSString stringWithFormat:@"%@%@%@.%@", pair[0], songMid, songMid, pair[1]],
+            [NSString stringWithFormat:@"%@%@.%@", pair[0], songMid, pair[1]],
+        ]) {
+            if (![filenames containsObject:name]) [filenames addObject:name];
+        }
+    }
+    NSMutableArray<NSString *> *mids = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *types = [NSMutableArray array];
+    for (NSUInteger i = 0; i < filenames.count; i++) { [mids addObject:songMid]; [types addObject:@0]; }
+    NSDictionary *vkeyParam = @{
+        @"filename": filenames, @"guid": [self qqGUID], @"songmid": mids,
+        @"songtype": types, @"uin": cred[@"musicID"], @"loginflag": @1, @"platform": @"20",
+    };
+    // g_tk：h=5381; h=h*33+b（回绕）; & 0x7FFFFFFF
+    uint32_t hash = 5381;
+    NSData *gtkData = [cred[@"gtkKey"] dataUsingEncoding:NSUTF8StringEncoding];
+    const uint8_t *bytes = gtkData.bytes;
+    for (NSUInteger i = 0; i < gtkData.length; i++) hash = hash * 33 + bytes[i];
+    NSInteger gtk = hash & 0x7FFFFFFF;
+    NSDictionary *webBody = @{
+        @"comm": @{@"uin": @([cred[@"musicID"] longLongValue]), @"format": @"json",
+                   @"ct": @19, @"cv": @0, @"g_tk": @(gtk), @"authst": cred[@"loginKey"]},
+        @"req": @{@"module": @"CDN.SrfCdnDispatchServer", @"method": @"GetCdnDispatch",
+                  @"param": @{@"guid": [self qqGUID], @"calltype": @0, @"userip": @""}},
+        @"req_0": @{@"module": @"vkey.GetVkeyServer", @"method": @"CgiGetVkey",
+                    @"param": vkeyParam},
+    };
+    NSString *json = [[NSString alloc] initWithData:
+        [NSJSONSerialization dataWithJSONObject:webBody options:0 error:nil]
+        encoding:NSUTF8StringEncoding];
+    NSString *encoded = [json stringByAddingPercentEncodingWithAllowedCharacters:
+                         NSCharacterSet.alphanumericCharacterSet];
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:
+        @"https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&data=%@", encoded]];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.timeoutInterval = 15;
+    [request setValue:@"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:80.0) Gecko/20100101 Firefox/80.0"
+        forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"https://y.qq.com/" forHTTPHeaderField:@"Referer"];
+    [request setValue:@"https://y.qq.com" forHTTPHeaderField:@"Origin"];
+    [request setValue:cred[@"cookie"] forHTTPHeaderField:@"Cookie"];
+    NSString *vkey = nil;
+    NSDictionary *response = [self qqHTTP:request];
+    BOOL transportFailure = response[@"error"] != nil
+        || [response[@"status"] integerValue] != 200;
+    if (!transportFailure) {
+        id root = [NSJSONSerialization JSONObjectWithData:response[@"data"] options:0 error:nil];
+        if ([root isKindOfClass:[NSDictionary class]]
+            && [((NSDictionary *)root)[@"code"] integerValue] == 0) {
+            NSDictionary *req = [((NSDictionary *)root)[@"req_0"] isKindOfClass:[NSDictionary class]]
+                ? ((NSDictionary *)root)[@"req_0"] : nil;
+            if ([req[@"code"] integerValue] == 0
+                && [req[@"data"] isKindOfClass:[NSDictionary class]]) {
+                vkey = [self qqExtractVKey:req[@"data"]];
+            }
+        } else transportFailure = YES;
+    }
+    if (!vkey) { // Android musicu 兜底
+        NSDictionary *result = [self qqMusicu:@"vkey.GetVkeyServer" method:@"CgiGetVkey"
+            param:vkeyParam credentials:cred includeAuth:YES];
+        if (result[@"data"]) vkey = [self qqExtractVKey:result[@"data"]];
+    }
+    if (vkey) {
+        cache[cacheKey] = @{@"vkey": vkey, @"at": @(NSDate.date.timeIntervalSince1970)};
+        if (cache.count > 64) [cache removeAllObjects];
+    } else {
+        cooldown[cacheKey] = @(NSDate.date.timeIntervalSince1970 + (transportFailure ? 300 : 3600));
+    }
+    return vkey;
+}
+
+#pragma mark - QQ imusic_tj 上报
+
+- (NSString *)qqXMLEscape:(NSString *)value {
+    NSString *result = value ?: @"";
+    result = [result stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
+    result = [result stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
+    result = [result stringByReplacingOccurrencesOfString:@">" withString:@"&gt;"];
+    result = [result stringByReplacingOccurrencesOfString:@"\"" withString:@"&quot;"];
+    result = [result stringByReplacingOccurrencesOfString:@"'" withString:@"&apos;"];
+    return result;
+}
+
+// stored-block gzip（与 Cyanic 手写封装逐字节一致）。
+- (NSData *)qqGzipStored:(NSData *)data {
+    NSMutableData *out = [NSMutableData data];
+    uint8_t header[10] = {0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0x03};
+    [out appendBytes:header length:10];
+    NSUInteger offset = 0;
+    do {
+        NSUInteger chunk = MIN(data.length - offset, (NSUInteger)65535);
+        BOOL last = offset + chunk >= data.length;
+        uint8_t flag = last ? 0x01 : 0x00;
+        uint16_t len = (uint16_t)chunk;
+        uint16_t nlen = ~len;
+        [out appendBytes:&flag length:1];
+        [out appendBytes:&len length:2];
+        [out appendBytes:&nlen length:2];
+        [out appendData:[data subdataWithRange:NSMakeRange(offset, chunk)]];
+        offset += chunk;
+    } while (offset < data.length);
+    uint32_t crc = 0xFFFFFFFF;
+    const uint8_t *bytes = data.bytes;
+    for (NSUInteger i = 0; i < data.length; i++) {
+        crc ^= bytes[i];
+        for (int bit = 0; bit < 8; bit++) {
+            crc = (crc >> 1) ^ (0xEDB88320 & (uint32_t)(-(int32_t)(crc & 1)));
+        }
+    }
+    crc ^= 0xFFFFFFFF;
+    uint32_t size = (uint32_t)(data.length & 0xFFFFFFFF);
+    [out appendBytes:&crc length:4];
+    [out appendBytes:&size length:4];
+    return out;
+}
+
+// 回执 code 解析容错：原文/去前导零/首个 { 截取。
+- (NSNumber *)qqParseReportCode:(NSData *)data {
+    if (!data.length) return nil;
+    NSMutableArray<NSData *> *candidates = [NSMutableArray arrayWithObject:data];
+    const uint8_t *bytes = data.bytes;
+    NSUInteger start = 0;
+    while (start < data.length && bytes[start] == 0) start++;
+    if (start > 0 && start < data.length) {
+        [candidates addObject:[data subdataWithRange:NSMakeRange(start, data.length - start)]];
+    }
+    for (NSUInteger i = 0; i < data.length; i++) {
+        if (bytes[i] == '{') {
+            [candidates addObject:[data subdataWithRange:NSMakeRange(i, data.length - i)]];
+            break;
+        }
+    }
+    for (NSData *candidate in candidates) {
+        id root = [NSJSONSerialization JSONObjectWithData:candidate options:0 error:nil];
+        if ([root isKindOfClass:[NSDictionary class]] && ((NSDictionary *)root)[@"code"]) {
+            return @([((NSDictionary *)root)[@"code"] integerValue]);
+        }
+    }
+    return nil;
+}
+
+// outcome: 0 accepted / 1 preSendFailed / 2 rejected / 3 uncertain / 4 skipped
+- (NSDictionary *)sendQQSegment:(NSDictionary *)segment {
+    NSInteger seconds = [segment[@"seconds"] integerValue];
+    if (seconds <= 0) return @{@"outcome": @4, @"reason": @"零秒段"};
+    NSInteger allowance = 24 * 3600 - [self qqDailyReportedSeconds];
+    if (allowance <= 0) return @{@"outcome": @4, @"reason": @"今日已达 24 小时上限"};
+    seconds = MIN(seconds, allowance);
+    NSDictionary *cred = [self qqCredentials];
+    if (!cred) return @{@"outcome": @1, @"reason": @"QQ 凭证不可用（未登录或 key 缺失）"};
+    [self qqEnsureQIMEI];
+    // 会话过期探针：过期码拦住入待补（过期时 imusic_tj 回 code=0 却不入账，
+    // 2026-12-24 Cyanic 事故）；其他探针失败照常发送。插件不能强制续期。
+    NSDictionary *probe = [self qqMusicu:@"music.soundPower.SoundPowerSvr"
+        method:@"QueryLevelDetailPage" param:@{} credentials:cred includeAuth:YES];
+    if (probe[@"code"] && [self qqIsExpiredCode:[probe[@"code"] integerValue]]) {
+        return @{@"outcome": @1, @"reason": @"QQ 会话过期探针拦截，等宿主续期"};
+    }
+    NSDictionary *session = [self qqEnsureSession:cred];
+    if (!session) return @{@"outcome": @1, @"reason": @"GetSession 失败"};
+    NSDictionary *identity = [self qqResolveIdentity:segment credentials:cred];
+    if (!identity) return @{@"outcome": @1, @"reason": @"歌曲身份解析失败"};
+    NSString *songMid = segment[@"songMid"];
+    NSString *vkey = [self qqFetchVKey:songMid mediaMid:identity[@"mediaMid"] credentials:cred];
+    if (!vkey) return @{@"outcome": @4, @"reason": @"无 vkey"};
+    long long optime = (long long)NSDate.date.timeIntervalSince1970;
+    NSString *timekey = [self qqMD5Hex:[NSString stringWithFormat:@"%lld%ld%@gk2$Lh-&l4#!4iow",
+                                        optime, (long)seconds, cred[@"musicID"]] uppercase:YES];
+    NSDictionary *scene = @{
+        @"screen_on": @1, @"app_in": @1, @"app_time": @(seconds),
+        @"playpage_time": @((NSInteger)(seconds * 0.4)),
+        @"tag_id": @10001, @"tag_type": @15, @"start_playtype": @0, @"start_playtime": @0,
+    };
+    NSString *sceneBase64 = [[NSJSONSerialization dataWithJSONObject:scene options:0 error:nil]
+                             base64EncodedStringWithOptions:0];
+    NSArray<NSArray<NSString *> *> *commPairs = @[
+        @[@"ct", @"11"], @[@"cv", @"14090008"], @[@"v", @"14090008"],
+        @[@"chid", @"10003505"], @[@"tmeAppID", @"qqmusic"],
+        @[@"QIMEI", [self qqQIMEI]], @[@"QIMEI36", [self qqQIMEI36]],
+        @[@"OpenUDID", [self qqOpenUDID]], @[@"udid", [self qqOpenUDID]],
+        @[@"OpenUDID2", [self qqOpenUDID]], @[@"aid", [self qqAndroidID]],
+        @[@"os_ver", @"10"], @[@"phonetype", @"MI 6"],
+        @[@"devicelevel", @"29"], @[@"newdevicelevel", @"29"], @[@"rom", [self qqROM]],
+        @[@"guid", [self qqGUID]], @[@"qq", cred[@"musicID"]], @[@"authst", cred[@"authst"]],
+        @[@"tmeLoginType", [NSString stringWithFormat:@"%@", cred[@"loginType"]]],
+        @[@"uid", session[@"uid"]], @[@"sid", session[@"sid"]],
+    ];
+    NSString *artists = [segment[@"artists"] stringByReplacingOccurrencesOfString:@" / " withString:@","];
+    NSArray<NSArray<NSString *> *> *attrs = @[
+        @[@"cmd", @"1"], @[@"optime", [NSString stringWithFormat:@"%lld", optime]],
+        @[@"nettype", @"1030"], @[@"QQ", cred[@"musicID"]], @[@"uid", session[@"uid"]],
+        @[@"os", @"10"], @[@"model", @"MI 6"], @[@"version", @"14.9.0.8"],
+        @[@"songtype", @"1"], @[@"playtype", @"5"], @[@"from", @"8,"],
+        @[@"openstore", @"0"], @[@"crytype", @"2"], @[@"paytype", @"1"],
+        @[@"hijackflag", @"1001"], @[@"desktoplyric", @"0"], @[@"playdevice", @"0"],
+        @[@"playlist_mode", @"0"], @[@"outdev", @"0"], @[@"url", @"16"],
+        @[@"playmode", @"1"], @[@"repeat_times", @"-1"], @[@"string25", @"free"],
+        @[@"string26", @"n"], @[@"string29", @"0"], @[@"supersound", @"5"],
+        @[@"cdn", @""], @[@"cdnip", @""], @[@"hasFirstBuffer", @"3"],
+        @[@"filetype", @"4"], @[@"err", @"0"], @[@"time2", @"161"],
+        @[@"issoftdecode", @"1"], @[@"component_type", @"-1"], @[@"wait_time", @"325"],
+        @[@"player_retry", @"0"],
+        @[@"audiotime", [NSString stringWithFormat:@"%@", segment[@"durationMS"]]],
+        @[@"timekey", timekey], @[@"co_singer", artists], @[@"vkey", vkey],
+        @[@"time", [NSString stringWithFormat:@"%ld", (long)seconds]],
+        @[@"play_duration_mi", [NSString stringWithFormat:@"%ld", (long)seconds * 1000]],
+        @[@"errcode", @""], @[@"play_speed", @"1.0"], @[@"vip_level", @"69632"],
+        @[@"audio_effect", @"0:0"], @[@"string27", sceneBase64],
+        @[@"songid", [NSString stringWithFormat:@"%@", identity[@"songID"]]],
+        @[@"singerid", @"0"], @[@"fversion", @"0"], @[@"buildver", @"1"],
+    ];
+    NSMutableString *xml = [NSMutableString stringWithString:
+        @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<root>\r\n"];
+    for (NSArray<NSString *> *pair in commPairs) {
+        [xml appendFormat:@"    <%@>%@</%@>\r\n", pair[0], [self qqXMLEscape:pair[1]], pair[0]];
+    }
+    [xml appendString:@"    <cid>228</cid>\r\n    <item"];
+    for (NSArray<NSString *> *pair in attrs) {
+        [xml appendFormat:@" %@=\"%@\"", pair[0], [self qqXMLEscape:pair[1]]];
+    }
+    [xml appendString:@"/>\r\n</root>"];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:@"https://stat6.y.qq.com/android/fcgi-bin/imusic_tj"]];
+    request.HTTPMethod = @"POST";
+    request.timeoutInterval = 20;
+    [request setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"gzip" forHTTPHeaderField:@"Content-Encoding"];
+    [request setValue:@"QQMusic 14090008(android 10)" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:cred[@"cookie"] forHTTPHeaderField:@"Cookie"];
+    request.HTTPBody = [self qqGzipStored:[xml dataUsingEncoding:NSUTF8StringEncoding]];
+    NSDictionary *response = [self qqHTTP:request];
+    NSInteger status = [response[@"status"] integerValue];
+    if (response[@"error"]) {
+        return @{@"outcome": @3, @"reason": [NSString stringWithFormat:@"网络错误 %@", response[@"error"]]};
+    }
+    if (status != 200) {
+        return @{@"outcome": status >= 500 ? @3 : @2,
+                 @"reason": [NSString stringWithFormat:@"HTTP %ld", (long)status]};
+    }
+    NSNumber *code = [self qqParseReportCode:response[@"data"]];
+    if (!code) return @{@"outcome": @3, @"reason": @"回执不可判读"};
+    if (code.integerValue != 0) {
+        return @{@"outcome": @2, @"reason": [NSString stringWithFormat:@"服务端 code=%@", code]};
+    }
+    [self addQQDailyReportedSeconds:seconds];
+    if ([segment[@"first"] boolValue]) { // 首段回写最近播放，失败不影响上报结果
+        [self qqMusicu:@"music.musicasset.PlayRecentlyWrite" method:@"ReportPlayRecentlyInfo"
+            param:@{@"data": @[@{
+                @"id": [NSString stringWithFormat:@"%@", identity[@"songID"]],
+                @"type": @2,
+                @"lastTime": @((long long)NSDate.date.timeIntervalSince1970),
+                @"listenCnt": @1, @"auxillaryID": songMid,
+            }]} credentials:cred includeAuth:YES];
+    }
+    return @{@"outcome": @0, @"reason": @"", @"seconds": @(seconds)};
+}
+
 #pragma mark - NowPlaying 边沿
 
 - (void)nowPlayingInfoChanged:(NSDictionary *)info {
@@ -1167,8 +2114,13 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
            CDTVersion, NSBundle.mainBundle.bundleIdentifier ?: @"?",
            NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?");
     [self enumerateCredentials]; // 只 boot 枚举一次（波1 回前台全量枚举刷屏）
+    CDTLog(@"[sync] 网易云时长同步%@，QQ时长同步%@，简易日志%@",
+           CDTNetEaseSyncEnabled() ? @"开" : @"关",
+           CDTQQSyncEnabled() ? @"开" : @"关",
+           CDTSimpleLogEnabled() ? @"开" : @"关");
     [self pollStateFile];
     [self flushPendingSegments]; // 上次进程留下的待补段先补发
+    [self flushQQPendingSegments];
     self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
                                                         target:self
                                                       selector:@selector(pollStateFile)
@@ -1179,6 +2131,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
                     usingBlock:^(NSNotification *note) {
                         [[CDTObserver shared] pollStateFile];
                         [[CDTObserver shared] flushPendingSegments];
+                        [[CDTObserver shared] flushQQPendingSegments];
                     }];
     [center addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil
                     usingBlock:^(NSNotification *note) { CDTLog(@"[app] 进后台"); }];
@@ -1215,20 +2168,73 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 // ---------------------------------------------------------------- 设置页入口
 
 @interface CDTLogViewController : UIViewController
+@property (nonatomic, strong) UITextView *textView;
+@property (nonatomic, strong) UISwitch *neteaseSwitch;
+@property (nonatomic, strong) UISwitch *qqSwitch;
+@property (nonatomic, strong) UISwitch *simpleSwitch;
 @end
 
 @implementation CDTLogViewController
+
+// 简易模式只显 boot/同步开关/上报结果/待补，隐藏 np/state/cred/ui 细节。
+- (NSString *)displayedLog {
+    NSString *log = [NSString stringWithContentsOfFile:CDTLogPath()
+                                              encoding:NSUTF8StringEncoding error:nil] ?: @"（暂无日志）";
+    if (!CDTSimpleLogEnabled()) return log;
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *line in [log componentsSeparatedByString:@"\n"]) {
+        if ([line containsString:@"[boot]"] || [line containsString:@"[sync]"]
+            || [line containsString:@"[ncbl]"] || [line containsString:@"[qq]"]
+            || [line containsString:@"待补"]) {
+            [kept addObject:line];
+        }
+    }
+    return kept.count ? [kept componentsJoinedByString:@"\n"] : @"（简易日志暂无上报记录）";
+}
+
+- (void)refreshText {
+    self.textView.text = [NSString stringWithFormat:@"%@\n\n—— 日志%@ ——\n%@",
+        [CDTObserver shared].statusSummary,
+        CDTSimpleLogEnabled() ? @"（简易）" : @"（详细）",
+        [self displayedLog]];
+}
+
+- (UISwitch *)addSwitchRow:(NSString *)title y:(CGFloat)y on:(BOOL)on action:(SEL)action {
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(16, y, 220, 31)];
+    label.text = title;
+    label.font = [UIFont systemFontOfSize:15];
+    [self.view addSubview:label];
+    UISwitch *toggle = [[UISwitch alloc] init];
+    toggle.on = on;
+    toggle.frame = CGRectMake(self.view.bounds.size.width - 67, y, 51, 31);
+    toggle.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    [toggle addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+    [self.view addSubview:toggle];
+    return toggle;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"时长上报插件";
     self.view.backgroundColor = UIColor.systemBackgroundColor;
-    UITextView *textView = [[UITextView alloc] initWithFrame:self.view.bounds];
-    textView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    textView.editable = NO;
-    textView.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
-    NSString *log = [NSString stringWithContentsOfFile:CDTLogPath() encoding:NSUTF8StringEncoding error:nil] ?: @"（暂无日志）";
-    textView.text = [NSString stringWithFormat:@"%@\n\n—— 日志 ——\n%@", [CDTObserver shared].statusSummary, log];
-    [self.view addSubview:textView];
+    CGFloat top = 100;
+    self.neteaseSwitch = [self addSwitchRow:@"网易云时长同步" y:top
+                                         on:CDTNetEaseSyncEnabled()
+                                     action:@selector(neteaseSwitchChanged)];
+    self.qqSwitch = [self addSwitchRow:@"QQ时长同步" y:top + 44
+                                    on:CDTQQSyncEnabled()
+                                action:@selector(qqSwitchChanged)];
+    self.simpleSwitch = [self addSwitchRow:@"简易日志" y:top + 88
+                                        on:CDTSimpleLogEnabled()
+                                    action:@selector(simpleSwitchChanged)];
+    self.textView = [[UITextView alloc] initWithFrame:
+        CGRectMake(0, top + 132, self.view.bounds.size.width,
+                   self.view.bounds.size.height - top - 132)];
+    self.textView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.textView.editable = NO;
+    self.textView.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    [self.view addSubview:self.textView];
+    [self refreshText];
     self.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithTitle:@"复制" style:UIBarButtonItemStylePlain
                                         target:self action:@selector(copyLog)];
@@ -1236,10 +2242,31 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
                                                       target:self action:@selector(dismiss)];
 }
+
+- (void)neteaseSwitchChanged {
+    [NSUserDefaults.standardUserDefaults setBool:self.neteaseSwitch.on forKey:@"cdt.neteaseSync"];
+    CDTLog(@"[sync] 网易云时长同步%@", self.neteaseSwitch.on ? @"开" : @"关");
+    if (self.neteaseSwitch.on) [[CDTObserver shared] flushPendingSegments];
+    [self refreshText];
+}
+
+- (void)qqSwitchChanged {
+    [NSUserDefaults.standardUserDefaults setBool:self.qqSwitch.on forKey:@"cdt.qqSync"];
+    CDTLog(@"[sync] QQ时长同步%@", self.qqSwitch.on ? @"开" : @"关");
+    if (self.qqSwitch.on) [[CDTObserver shared] flushQQPendingSegments];
+    [self refreshText];
+}
+
+- (void)simpleSwitchChanged {
+    [NSUserDefaults.standardUserDefaults setBool:self.simpleSwitch.on forKey:@"cdt.simpleLog"];
+    CDTLog(@"[sync] 简易日志%@", self.simpleSwitch.on ? @"开" : @"关");
+    [self refreshText];
+}
+
 - (void)copyLog {
-    NSString *log = [NSString stringWithContentsOfFile:CDTLogPath() encoding:NSUTF8StringEncoding error:nil] ?: @"";
     UIPasteboard.generalPasteboard.string =
-        [NSString stringWithFormat:@"%@\n\n%@", [CDTObserver shared].statusSummary, log];
+        [NSString stringWithFormat:@"%@\n\n%@", [CDTObserver shared].statusSummary,
+         [self displayedLog]];
 }
 - (void)dismiss { [self dismissViewControllerAnimated:YES completion:nil]; }
 @end
