@@ -1,4 +1,9 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.10：device_register 端点修正——0.6.9 用 log.zijieapi.com
+//        /service/2/device_register/ 真机 404（TLB）；正确 host 为
+//        log.snssdk.com（字节 applog UriConfig 经典端点，aid=386088
+//        实测 200 返回 device_id_str/install_id_str）。query
+//        device_id/iid/fp 全 0，补 X-SS-STUB（body MD5 大写）。
 // 0.6.9：修回真机 0.6.3 参数——0.6.4 合入签名机时以 0.6.0 旧源码
 //        为底，覆盖了 0.6.3 已改好的真机形态：device_id/install_id
 //        是未注册的本地合成号（0.6.3 为真机注册号，字节后台丢弃
@@ -89,7 +94,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.9";
+static NSString *const CDTVersion = @"0.6.10";
 
 // ---------------------------------------------------------------- 日志
 
@@ -2760,14 +2765,23 @@ static NSLock *CDTQishuiPendingLock(void) {
     };
     NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
     if (!bodyData) return NO;
-    NSString *url = [NSString stringWithFormat:
-        @"https://log.zijieapi.com/service/2/device_register/?%@",
-        [self qishuiCommonQueryWithDeviceID:@"0"]];
+    // 正确 host 是 log.snssdk.com；log.zijieapi.com 同路径 404。
+    // 注册前 device_id/iid/fp 全 0（实测 aid=386088 返回注册号）。
+    NSString *url = @"https://log.snssdk.com/service/2/device_register/?"
+        @"aid=386088&app_name=luna_pc&device_id=0&iid=0"
+        @"&version_name=4.0.0&version_code=40000000&channel=official"
+        @"&device_platform=windows&device_type=Windows"
+        @"&os_version=Windows%2011&fp=0";
     NSMutableURLRequest *request = [NSMutableURLRequest
         requestWithURL:[NSURL URLWithString:url]];
     request.HTTPMethod = @"POST";
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [request setValue:@"LunaPC/4.0.0(604844871)" forHTTPHeaderField:@"User-Agent"];
+    unsigned char digest[CC_MD5_DIGEST_LENGTH];
+    CC_MD5(bodyData.bytes, (CC_LONG)bodyData.length, digest);
+    NSMutableString *stub = [NSMutableString stringWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) [stub appendFormat:@"%02X", digest[i]];
+    [request setValue:stub forHTTPHeaderField:@"X-SS-STUB"];
     request.HTTPBody = bodyData;
     NSDictionary *response = [self qishuiHTTP:request];
     NSInteger status = [response[@"status"] integerValue];
