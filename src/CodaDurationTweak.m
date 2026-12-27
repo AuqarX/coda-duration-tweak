@@ -1,4 +1,8 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.5：汽水接外部签名机——song-tab/action 发前先向签名服务取
+//        x-helios/x-medusa（URL 带 aid=386088，body 原文送签，
+//        Cookie 不出手机）；签名地址/token 在面板汽水卡下填写存
+//        NSUserDefaults，未填或取签失败整段留待补，不再无签名直发。
 // 0.6.4：汽水仍不涨修复——移植真机 0.6.3 形态（LunaPC 4.0.0、applog
 //        user/header/events 完整 envelope、/luna/pc/action play 计数），
 //        并修成功判定：played_media/pc/action 看 body status_code，
@@ -60,7 +64,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.4";
+static NSString *const CDTVersion = @"0.6.5";
 
 // ---------------------------------------------------------------- 日志
 
@@ -2672,6 +2676,59 @@ static NSLock *CDTQishuiPendingLock(void) {
     return cookieHeader;
 }
 
+// 外部签名机（云电脑 Wine+bdms）：只送 {url,ua,body}，Cookie 不出手机。
+// 地址/token 面板填写；未配置或失败返回 NO，调用方整段留待补。
+- (BOOL)qishuiApplySignatureToRequest:(NSMutableURLRequest *)request
+                             bodyData:(NSData *)bodyData {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *base = [[defaults stringForKey:@"cdt.qishuiSignerURL"] ?: @""
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *token = [defaults stringForKey:@"cdt.qishuiSignerToken"] ?: @"";
+    if (!base.length || !token.length) {
+        CDTLog(@"[qishui] 签名机未配置（面板汽水卡下填地址/token），留待补");
+        return NO;
+    }
+    while ([base hasSuffix:@"/"]) base = [base substringToIndex:base.length - 1];
+    NSString *body = [[NSString alloc] initWithData:bodyData
+                                           encoding:NSUTF8StringEncoding] ?: @"";
+    NSDictionary *payload = @{
+        @"url": request.URL.absoluteString ?: @"",
+        @"ua": [request valueForHTTPHeaderField:@"User-Agent"] ?: @"",
+        @"body": body,
+    };
+    NSData *payloadData = [NSJSONSerialization dataWithJSONObject:payload
+                                                          options:0 error:nil];
+    if (!payloadData) return NO;
+    NSMutableURLRequest *signRequest = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:[base stringByAppendingString:@"/sign"]]];
+    signRequest.HTTPMethod = @"POST";
+    [signRequest setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [signRequest setValue:token forHTTPHeaderField:@"x-signer-token"];
+    signRequest.HTTPBody = payloadData;
+    NSDictionary *response = [self qishuiHTTP:signRequest];
+    NSInteger status = [response[@"status"] integerValue];
+    id parsed = response[@"data"]
+        ? [NSJSONSerialization JSONObjectWithData:response[@"data"] options:0 error:nil]
+        : nil;
+    NSDictionary *headers = [parsed isKindOfClass:[NSDictionary class]]
+        ? parsed[@"headers"] : nil;
+    if (response[@"error"] || status != 200
+        || ![headers isKindOfClass:[NSDictionary class]]
+        || ![headers[@"X-Helios"] length] || ![headers[@"X-Medusa"] length]) {
+        CDTLog(@"[qishui] 取签名失败 HTTP %ld，留待补", (long)status);
+        return NO;
+    }
+    for (NSString *name in headers) {
+        if ([name isKindOfClass:[NSString class]]
+            && [headers[name] isKindOfClass:[NSString class]])
+            [request setValue:headers[name] forHTTPHeaderField:name];
+    }
+    CDTLog(@"[qishui] 已取签名 helios=%lu medusa=%lu",
+           (unsigned long)[headers[@"X-Helios"] length],
+           (unsigned long)[headers[@"X-Medusa"] length]);
+    return YES;
+}
+
 - (void)qishuiApplyStubToRequest:(NSMutableURLRequest *)request bodyData:(NSData *)bodyData {
     unsigned char digest[CC_MD5_DIGEST_LENGTH];
     CC_MD5(bodyData.bytes, (CC_LONG)bodyData.length, digest);
@@ -2736,6 +2793,7 @@ static NSLock *CDTQishuiPendingLock(void) {
     [request setValue:@"0" forHTTPHeaderField:@"x-luna-is-background-req"];
     [request setValue:@"1" forHTTPHeaderField:@"x-luna-is-local-user"];
     [self qishuiApplyStubToRequest:request bodyData:bodyData];
+    if (![self qishuiApplySignatureToRequest:request bodyData:bodyData]) return NO;
     NSString *cookieHeader = [self qishuiCookieHeaderWithCredentials:credentials];
     if (cookieHeader.length) [request setValue:cookieHeader forHTTPHeaderField:@"Cookie"];
     request.HTTPBody = bodyData;
@@ -2786,6 +2844,7 @@ static NSLock *CDTQishuiPendingLock(void) {
     [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
     [request setValue:@"LunaPC/4.0.0(604844871)" forHTTPHeaderField:@"User-Agent"];
     [self qishuiApplyStubToRequest:request bodyData:bodyData];
+    if (![self qishuiApplySignatureToRequest:request bodyData:bodyData]) return NO;
     NSString *cookieHeader = [self qishuiCookieHeaderWithCredentials:credentials];
     if (cookieHeader.length) [request setValue:cookieHeader forHTTPHeaderField:@"Cookie"];
     request.HTTPBody = bodyData;
@@ -2939,9 +2998,10 @@ static NSLock *CDTQishuiPendingLock(void) {
                                    (long)recentStatus, responseBody]);
     }
     if ([segment[@"kind"] isEqualToString:@"start"]) {
-        [self sendQishuiPlayActionForSegment:segment
-                                 credentials:credentials
-                                    deviceID:deviceID];
+        BOOL actionOK = [self sendQishuiPlayActionForSegment:segment
+                                                 credentials:credentials
+                                                    deviceID:deviceID];
+        if (!actionOK) return @{@"outcome": @1, @"reason": @"play action 未成功（签名/服务端），留待补"};
     }
     // 结算段另走 played_media 回传；body 非 0 判被拒、整段留待补，
     // 不再 HTTP 200 就当已发送（旧判定掩盖服务端拒绝）。
@@ -3557,6 +3617,8 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 @property (nonatomic, strong) UISwitch *qqSwitch;
 @property (nonatomic, strong) UISwitch *qishuiSwitch;
 @property (nonatomic, strong) UISwitch *kugouSwitch;
+@property (nonatomic, strong) UITextField *signerURLField;
+@property (nonatomic, strong) UITextField *signerTokenField;
 @end
 
 @implementation CDTSyncPanelViewController
@@ -3791,6 +3853,54 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
         on:CDTKugouSyncEnabled() action:@selector(kugouSwitchChanged) toggle:&toggle];
     self.kugouSwitch = toggle;
 
+    // 汽水签名机设置：地址/token 存 NSUserDefaults，token 不进日志。
+    UIView *signerCard = [[UIView alloc] init];
+    signerCard.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    signerCard.layer.cornerRadius = 22;
+    UILabel *signerTitle = [self label:@"汽水签名机"
+                                  font:[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]
+                                 color:UIColor.labelColor];
+    UILabel *signerDesc = [self label:@"汽水时长请求需动态签名。填签名服务地址与 token 后保存，Cookie 不会发给签名服务。"
+                                 font:[UIFont systemFontOfSize:13]
+                                color:UIColor.secondaryLabelColor];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    UITextField *urlField = [[UITextField alloc] init];
+    urlField.placeholder = @"https://签名服务地址";
+    urlField.text = [defaults stringForKey:@"cdt.qishuiSignerURL"] ?: @"";
+    urlField.keyboardType = UIKeyboardTypeURL;
+    urlField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    urlField.autocorrectionType = UITextAutocorrectionTypeNo;
+    urlField.borderStyle = UITextBorderStyleRoundedRect;
+    urlField.font = [UIFont systemFontOfSize:14];
+    self.signerURLField = urlField;
+    UITextField *tokenField = [[UITextField alloc] init];
+    tokenField.placeholder = @"签名 token";
+    tokenField.text = [defaults stringForKey:@"cdt.qishuiSignerToken"] ?: @"";
+    tokenField.secureTextEntry = YES;
+    tokenField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    tokenField.autocorrectionType = UITextAutocorrectionTypeNo;
+    tokenField.borderStyle = UITextBorderStyleRoundedRect;
+    tokenField.font = [UIFont systemFontOfSize:14];
+    self.signerTokenField = tokenField;
+    UIButton *saveButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [saveButton setTitle:@"保存签名设置" forState:UIControlStateNormal];
+    saveButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    [saveButton.heightAnchor constraintEqualToConstant:40].active = YES;
+    [saveButton addTarget:self action:@selector(saveSignerSettings)
+        forControlEvents:UIControlEventTouchUpInside];
+    UIStackView *signerStack = [[UIStackView alloc] initWithArrangedSubviews:@[
+        signerTitle, signerDesc, urlField, tokenField, saveButton]];
+    signerStack.axis = UILayoutConstraintAxisVertical;
+    signerStack.spacing = 10;
+    signerStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [signerCard addSubview:signerStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [signerStack.topAnchor constraintEqualToAnchor:signerCard.topAnchor constant:16],
+        [signerStack.leadingAnchor constraintEqualToAnchor:signerCard.leadingAnchor constant:16],
+        [signerStack.trailingAnchor constraintEqualToAnchor:signerCard.trailingAnchor constant:-16],
+        [signerStack.bottomAnchor constraintEqualToAnchor:signerCard.bottomAnchor constant:-16],
+    ]];
+
     UIButton *logButton = [UIButton buttonWithType:UIButtonTypeSystem];
     logButton.backgroundColor = UIColor.secondarySystemBackgroundColor;
     logButton.layer.cornerRadius = 16;
@@ -3802,7 +3912,7 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
         forControlEvents:UIControlEventTouchUpInside];
 
     UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:@[
-        header, neteaseCard, qqCard, qishuiCard, kugouCard, logButton]];
+        header, neteaseCard, qqCard, qishuiCard, kugouCard, signerCard, logButton]];
     content.axis = UILayoutConstraintAxisVertical;
     content.spacing = 12;
     [content setCustomSpacing:16 afterView:header];
@@ -3877,6 +3987,19 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
     CDTLog(@"[sync] 酷狗时长同步%@", self.kugouSwitch.on ? @"开" : @"关");
     if (self.kugouSwitch.on) [[CDTObserver shared] flushKugouPendingSegments];
     [self rebuild];
+}
+
+- (void)saveSignerSettings {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *url = [self.signerURLField.text ?: @""
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *token = [self.signerTokenField.text ?: @""
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    [defaults setObject:url forKey:@"cdt.qishuiSignerURL"];
+    [defaults setObject:token forKey:@"cdt.qishuiSignerToken"];
+    [self.view endEditing:YES];
+    CDTLog(@"[qishui] 签名设置已保存 configured=%@", (url.length && token.length) ? @"YES" : @"NO");
+    if (url.length && token.length) [[CDTObserver shared] flushQishuiPendingSegments];
 }
 
 - (void)dismiss { [self dismissViewControllerAnimated:YES completion:nil]; }
