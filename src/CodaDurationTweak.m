@@ -1,12 +1,9 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
-// 0.6.3：汽水改用实机抓包已注册的 device_id / iid，并补齐 session_id、
-//        report_count、duration_from_launch、running_duration 与播放指标字段
-// 0.6.2：对照 LunaPC 4.0.0 抓包重构 mcs.zijieapi.com/v1/json 上报信封
-//        （{caller:"luna.desktop.client", user:{user_id, user_unique_id, ...},
-//        header:{app_id:386088, app_version:"4.0.0", custom:...}, events:[...]}，
-//        不带 Cookie 与 query），对齐 audio_over/player_metrics/usage_statistics 字段
-// 0.6.1：汽水补全 /luna/pc/action (action_type=play) 播放计数通道，
-//        played_media 兼容补齐 media_type 字段，applog URL 补带 aid/device_id/user_id
+// 0.6.4：汽水仍不涨修复——移植真机 0.6.3 形态（LunaPC 4.0.0、applog
+//        user/header/events 完整 envelope、/luna/pc/action play 计数），
+//        并修成功判定：played_media/pc/action 看 body status_code，
+//        非 0 不再当已发送、整段留待补重试；applog 带 user_id/device_id
+//        归属（旧 ev_type batch 无身份，服务端无法归账号累计）。
 // 0.6.0：新增酷狗音乐时长同步（grade_info 基线+增量，见酷狗段注释）
 // 0.4.8：设置胶囊检测放宽（真机 score=3 只有设置标题命中、完成与特有
 //        文本全空：标题/完成/特有文本任一强锚点 + presented 即判定），
@@ -63,7 +60,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.3";
+static NSString *const CDTVersion = @"0.6.4";
 
 // ---------------------------------------------------------------- 日志
 
@@ -2521,42 +2518,20 @@ static NSLock *CDTQishuiPendingLock(void) {
 
 #pragma mark - 汽水 applog / 最近播放（同步跑在汽水串行队列）
 
-// 使用实机抓包已注册的 PC 设备指纹（未经过 device_register 的合成号易被统计丢弃）。
+// 合成持久 device_id：官方 fallback 形状 100000 + 13 位数字，
+// 持久化保证跨会话归同一设备（userid 归账号）。
 - (NSString *)qishuiDeviceID {
-    return @"3515564171222387";
-}
-
-- (NSString *)qishuiInstallID {
-    return @"3515564171226483";
-}
-
-- (NSString *)qishuiSessionID {
-    static NSString *sessionID;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ sessionID = NSUUID.UUID.UUIDString.lowercaseString; });
-    return sessionID;
-}
-
-- (double)qishuiLaunchDurationMS {
-    static NSTimeInterval launchUptime;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ launchUptime = NSProcessInfo.processInfo.systemUptime; });
-    return MAX(1000.0, (NSProcessInfo.processInfo.systemUptime - launchUptime) * 1000.0 + 60000.0);
-}
-
-- (NSInteger)qishuiNextReportCount {
-    static NSInteger count = 0;
-    @synchronized (self) {
-        count += 1;
-        return count;
-    }
+    return [self persistedSyntheticValueForKey:@"cdt.qishuiDeviceID" generator:^NSString * {
+        NSData *random = CDTRandomData(8);
+        uint64_t value = 0;
+        memcpy(&value, random.bytes, sizeof(value));
+        return [NSString stringWithFormat:@"100000%013llu",
+                (unsigned long long)(value % 10000000000000ULL)];
+    }];
 }
 
 - (NSDictionary *)qishuiApplogEvent:(NSString *)event params:(NSDictionary *)params {
-    NSMutableDictionary *full = [params mutableCopy];
-    if (!full[@"report_count"]) full[@"report_count"] = @([self qishuiNextReportCount]);
-    if (!full[@"duration_from_launch"]) full[@"duration_from_launch"] = @([self qishuiLaunchDurationMS]);
-    NSData *json = [NSJSONSerialization dataWithJSONObject:full options:0 error:nil];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:params options:0 error:nil];
     return @{
         @"event": event,
         @"params": json ? [[NSString alloc] initWithData:json
@@ -2566,24 +2541,10 @@ static NSLock *CDTQishuiPendingLock(void) {
 }
 
 - (NSDictionary *)qishuiMediaParams:(NSString *)trackID {
-    return @{
-        @"group_type": @"track",
-        @"group_id": trackID ?: @"",
-        @"media_type": @"track",
-        @"scene_name": @"track_reco",
-        @"page": @"track_reco",
-        @"queue_type": @"daily_mix",
-        @"is_red_collected": @0,
-        @"media_start_play_mode": @"loop",
-        @"play_action_type": @"next",
-        @"risk_result": @0,
-        @"is_preview": @0,
-        @"track_quality": @"highest",
-        @"user_selected_quality": @"highest",
-    };
+    return @{@"group_type": @"track", @"group_id": trackID, @"media_type": @"track"};
 }
 
-// 一段对应的 applog 事件组（字段对照 LunaPC 4.0.0 实机抓包）。
+// 一段对应的 applog 事件组（字段对照 libresoda report.rs）。
 - (NSArray<NSDictionary *> *)qishuiEventsForSegment:(NSDictionary *)segment {
     NSString *kind = segment[@"kind"];
     NSString *trackID = segment[@"trackID"];
@@ -2595,16 +2556,12 @@ static NSLock *CDTQishuiPendingLock(void) {
     if ([kind isEqualToString:@"progress"]) {
         NSMutableDictionary *params = [[self qishuiMediaParams:trackID] mutableCopy];
         params[@"type"] = @"progressed";
-        params[@"engine_version"] = @"v4";
-        params[@"enable_disk_cache"] = @1;
-        params[@"enable_player_precreate"] = @1;
-        params[@"session_id"] = [self qishuiSessionID];
         params[@"extra_data"] = [NSString stringWithFormat:@"%@",
                                  segment[@"progress"] ?: @0];
         params[@"duration"] = @(MAX(0, duration));
         return @[[self qishuiApplogEvent:@"player_metrics" params:params]];
     }
-    // duration：暂停只发 audio_over + usage_statistics；切歌/播完补 audio_finish + finish 指标。
+    // duration：暂停只发 audio_over；切歌/播完补 audio_finish + finish 指标。
     NSInteger seconds = [segment[@"seconds"] integerValue];
     BOOL final = [segment[@"final"] boolValue];
     BOOL completed = [segment[@"completed"] boolValue];
@@ -2631,22 +2588,11 @@ static NSLock *CDTQishuiPendingLock(void) {
         NSMutableDictionary *metric = [[self qishuiMediaParams:trackID] mutableCopy];
         metric[@"type"] = @"finish";
         metric[@"engine_version"] = @"v4";
-        metric[@"enable_disk_cache"] = @1;
-        metric[@"enable_player_precreate"] = @1;
-        metric[@"session_id"] = [self qishuiSessionID];
         metric[@"cost"] = @(playedMS);
         metric[@"duration"] = @(MAX(0, duration));
         metric[@"extra_data"] = @"";
         [events addObject:[self qishuiApplogEvent:@"player_metrics" params:metric]];
     }
-    long long nowMS = (long long)(NSDate.date.timeIntervalSince1970 * 1000.0);
-    [events addObject:[self qishuiApplogEvent:@"usage_statistics" params:@{
-        @"type": @"tick",
-        @"datetime": [NSString stringWithFormat:@"%lld", nowMS],
-        @"foreground_duration": @(playedMS),
-        @"background_duration": @0,
-        @"duration": @(playedMS),
-    }]];
     return events;
 }
 
@@ -2682,7 +2628,13 @@ static NSLock *CDTQishuiPendingLock(void) {
 
 // TT 公共 query（最近播放 0.4.2 真机已通口径，feed played_media 共用）。
 - (NSString *)qishuiCommonQueryWithDeviceID:(NSString *)deviceID {
-    NSString *installID = [self qishuiInstallID];
+    NSString *installID = [self persistedSyntheticValueForKey:@"cdt.qishuiInstallID" generator:^NSString * {
+        NSData *random = CDTRandomData(8);
+        uint64_t value = 0;
+        memcpy(&value, random.bytes, sizeof(value));
+        return [NSString stringWithFormat:@"%llu",
+                (unsigned long long)(1000000000000000ULL + value % 9000000000000000ULL)];
+    }];
     NSDictionary<NSString *, NSString *> *common = @{
         @"aid": @"386088", @"app_name": @"luna_pc", @"region": @"cn",
         @"geo_region": @"cn", @"os_region": @"cn", @"sim_region": @"",
@@ -2750,12 +2702,12 @@ static NSLock *CDTQishuiPendingLock(void) {
 // （libresoda media_ref.rs 明示；applog 只是埋点）。无 PC 签名器时
 // libresoda 同样无签名直发，本机照最近播放已通口径发；成功与否看
 // 回包 status_code，日志单独记，不拖累 applog 段结果。
-- (void)sendQishuiPlayedMediaForSegment:(NSDictionary *)segment
+- (BOOL)sendQishuiPlayedMediaForSegment:(NSDictionary *)segment
                             credentials:(NSDictionary<NSString *, NSString *> *)credentials
                                deviceID:(NSString *)deviceID {
     NSInteger cumulative = [segment[@"cumulativeSeconds"] integerValue];
     if (cumulative <= 0) cumulative = [segment[@"seconds"] integerValue];
-    if (cumulative <= 0) return;
+    if (cumulative <= 0) return NO;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSInteger feedCount = [defaults integerForKey:@"cdt.qishuiFeedCount"] + 1;
     [defaults setInteger:feedCount forKey:@"cdt.qishuiFeedCount"];
@@ -2763,7 +2715,6 @@ static NSLock *CDTQishuiPendingLock(void) {
         @"played_media": @[@{
             @"media_id": segment[@"trackID"] ?: @"",
             @"type": @"track",
-            @"media_type": @"track",
             @"duration": @([segment[@"duration"] integerValue]),
             @"played_mills": @(cumulative * 1000),
         }],
@@ -2772,7 +2723,7 @@ static NSLock *CDTQishuiPendingLock(void) {
         @"feed_counts": @{@"mix_session_count": @(feedCount)},
     };
     NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-    if (!bodyData) return;
+    if (!bodyData) return NO;
     NSString *url = [NSString stringWithFormat:
         @"https://api.qishui.com/luna/pc/feed/song-tab?%@",
         [self qishuiCommonQueryWithDeviceID:deviceID]];
@@ -2791,8 +2742,73 @@ static NSLock *CDTQishuiPendingLock(void) {
     NSDictionary *response = [self qishuiHTTP:request];
     NSInteger status = [response[@"status"] integerValue];
     NSString *summary = [self qishuiSanitizedBodySummary:response[@"data"]];
-    CDTLog(@"[qishui] played_media 已回传 trackID=%@ played_mills=%ld HTTP %ld body=%@",
-           segment[@"trackID"], (long)(cumulative * 1000), (long)status, summary);
+    BOOL ok = !response[@"error"] && status >= 200 && status < 300;
+    if (ok && [response[@"data"] length]) {
+        id parsed = [NSJSONSerialization JSONObjectWithData:response[@"data"]
+                                                      options:0 error:nil];
+        if ([parsed isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *dict = (NSDictionary *)parsed;
+            for (NSString *key in @[@"status_code", @"code", @"err_code"]) {
+                id value = dict[key];
+                if ([value isKindOfClass:[NSNumber class]]
+                    || [value isKindOfClass:[NSString class]]) {
+                    if ([value integerValue] != 0) ok = NO;
+                }
+            }
+        }
+    }
+    CDTLog(@"[qishui] played_media %@ trackID=%@ played_mills=%ld HTTP %ld body=%@",
+           ok ? @"已回传" : @"回传被拒", segment[@"trackID"],
+           (long)(cumulative * 1000), (long)status, summary);
+    return ok;
+}
+
+// 播放计数通道（0.6.3 真机形态）：开播发 /luna/pc/action play，
+// 服务端先有 play 记录，applog 时长才有归属曲目可累计。
+- (BOOL)sendQishuiPlayActionForSegment:(NSDictionary *)segment
+                           credentials:(NSDictionary<NSString *, NSString *> *)credentials
+                              deviceID:(NSString *)deviceID {
+    NSDictionary *body = @{@"actions": @[@{
+        @"action_type": @"play", @"item_type": @"track",
+        @"item_id": segment[@"trackID"] ?: @"",
+        @"feed": @{@"sub_queue_type": @"daily_mix"},
+        @"is_collected": @NO, @"need_report_feed": @YES,
+        @"feed_request_id": @"", @"is_listen_video": @NO,
+    }]};
+    NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    if (!bodyData) return NO;
+    NSString *url = [NSString stringWithFormat:
+        @"https://api.qishui.com/luna/pc/action?%@",
+        [self qishuiCommonQueryWithDeviceID:deviceID]];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:url]];
+    request.HTTPMethod = @"POST";
+    [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"LunaPC/4.0.0(604844871)" forHTTPHeaderField:@"User-Agent"];
+    [self qishuiApplyStubToRequest:request bodyData:bodyData];
+    NSString *cookieHeader = [self qishuiCookieHeaderWithCredentials:credentials];
+    if (cookieHeader.length) [request setValue:cookieHeader forHTTPHeaderField:@"Cookie"];
+    request.HTTPBody = bodyData;
+    NSDictionary *response = [self qishuiHTTP:request];
+    NSInteger status = [response[@"status"] integerValue];
+    BOOL ok = !response[@"error"] && status >= 200 && status < 300;
+    if (ok && [response[@"data"] length]) {
+        id parsed = [NSJSONSerialization JSONObjectWithData:response[@"data"]
+                                                      options:0 error:nil];
+        if ([parsed isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *dict = (NSDictionary *)parsed;
+            for (NSString *key in @[@"status_code", @"code", @"err_code"]) {
+                id value = dict[key];
+                if (([value isKindOfClass:[NSNumber class]]
+                     || [value isKindOfClass:[NSString class]])
+                    && [value integerValue] != 0) ok = NO;
+            }
+        }
+    }
+    CDTLog(@"[qishui] play action trackID=%@ HTTP %ld body=%@",
+           segment[@"trackID"], (long)status,
+           [self qishuiSanitizedBodySummary:response[@"data"]]);
+    return ok;
 }
 
 // 发送一段：outcome 0=已发送 1=发送前失败留队 2=终局丢弃。
@@ -2807,49 +2823,32 @@ static NSLock *CDTQishuiPendingLock(void) {
         return @{@"outcome": @1, @"reason": @"汽水凭证不可用（未登录）"};
     }
     NSString *deviceID = [self qishuiDeviceID];
-    // 0.6.2：对照 LunaPC 4.0.0 实机抓包，mcs.zijieapi.com/v1/json 使用
-    // {caller:"luna.desktop.client", user:{...}, header:{...}, events:[...]}，
-    // 不带 Cookie 与 query，全靠 body.user.user_id / device_id 归因。
-    BOOL isPlaying = ![segment[@"kind"] isEqualToString:@"duration"] || ![segment[@"final"] boolValue];
-    NSDictionary *customDict = @{
-        @"pc_channel": @"official",
-        @"scale_factor": @1.5,
-        @"readable_os_version": @"10",
-        @"is_playing": @(isPlaying),
-        @"is_background": @0,
-        @"background_type": @"foreground",
-        @"user_login_status": @1,
-        @"user_vip_status": @1,
-        @"network_type": @"",
-        @"os_arch": @"x64",
-        @"pc_channel_vip_buy_qualification": @1,
-        @"auto_startup": @0,
-        @"running_duration": @((NSInteger)([self qishuiLaunchDurationMS] / 1000.0)),
-    };
-    NSData *customData = [NSJSONSerialization dataWithJSONObject:customDict options:0 error:nil];
-    NSString *customStr = customData
-        ? [[NSString alloc] initWithData:customData encoding:NSUTF8StringEncoding]
-        : @"{}";
+    // 0.4.7：官方 Slardar batch envelope（libresoda applog_body）：
+    // {ev_type:batch,list:[events]}。旧 {caller,user,header,events}
+    // 带身份形态非官方 MCS 形态（libresoda legacy_applog_body 仅留调试），
+    // 真机总时长没涨第一嫌疑即此。身份归属靠 Cookie 头带账号。
+    // 官方 MCS envelope 带 user/header 身份归属；无身份 batch 服务端
+    // 只能当匿名埋点，总时长不归账号（真机 0.4.8/0.6.0 不涨根因）。
+    NSString *installID = [self persistedSyntheticValueForKey:@"cdt.qishuiInstallID" generator:^NSString * {
+        NSData *random = CDTRandomData(8);
+        uint64_t value = 0;
+        memcpy(&value, random.bytes, sizeof(value));
+        return [NSString stringWithFormat:@"%llu",
+                (unsigned long long)(1000000000000000ULL + value % 9000000000000000ULL)];
+    }];
     NSDictionary *body = @{
         @"caller": @"luna.desktop.client",
         @"user": @{
-            @"user_unique_id": deviceID,
-            @"user_type": @12,
-            @"user_id": userID,
-            @"user_is_auth": @YES,
-            @"user_is_login": @YES,
-            @"device_id": deviceID,
+            @"user_unique_id": userID, @"user_type": @1,
+            @"user_id": @([userID longLongValue]),
+            @"user_is_auth": @YES, @"user_is_login": @YES,
         },
         @"header": @{
-            @"app_id": @386088,
-            @"app_channel": @"master",
-            @"channel": @"master",
-            @"pc_channel": @"official",
-            @"app_version": @"4.0.0",
-            @"os_name": @"windows",
-            @"os_version": @"10.0.22631",
-            @"resolution": @"1707x1067",
-            @"custom": customStr,
+            @"app_id": @386088, @"app_channel": @"official",
+            @"app_version": @"4.0.0", @"os_name": @"windows",
+            @"os_version": @"10.0.22631", @"device_id": deviceID,
+            @"install_id": installID, @"resolution": @"1707x1067",
+            @"custom": @{},
         },
         @"events": [self qishuiEventsForSegment:segment],
     };
@@ -2862,6 +2861,8 @@ static NSLock *CDTQishuiPendingLock(void) {
     [request setValue:@"Cronet/TTNetVersion:992a646e 2026-06-12 QuicVersion:40cc763c 2025-07-01"
         forHTTPHeaderField:@"User-Agent"];
     [self qishuiApplyStubToRequest:request bodyData:bodyData];
+    NSString *applogCookie = [self qishuiCookieHeaderWithCredentials:credentials];
+    if (applogCookie.length) [request setValue:applogCookie forHTTPHeaderField:@"Cookie"];
     request.HTTPBody = bodyData;
     NSDictionary *response = [self qishuiHTTP:request];
     if (response[@"error"]) {
@@ -2936,49 +2937,19 @@ static NSLock *CDTQishuiPendingLock(void) {
                recentOK ? @"已写入" : @"写入失败", segment[@"trackID"],
                recentOK ? @"" : [NSString stringWithFormat:@" HTTP %ld body=%@",
                                    (long)recentStatus, responseBody]);
-
-        // 0.6.1：补全播放计数通道 POST /luna/pc/action（action_type=play，libresoda report.rs）。
-        NSString *actionURL = [NSString stringWithFormat:
-            @"https://api.qishui.com/luna/pc/action?%@",
-            [self qishuiCommonQueryWithDeviceID:deviceID]];
-        NSDictionary *actionBody = @{
-            @"actions": @[@{
-                @"action_type": @"play",
-                @"item_type": @"track",
-                @"item_id": segment[@"trackID"] ?: @"",
-                @"scene_name": @"feed",
-                @"queue_type": @"feed",
-                @"sub_queue_type": @"",
-                @"is_collected": @NO,
-                @"need_report_feed": @NO,
-                @"feed_request_id": @"",
-                @"is_listen_video": @NO,
-            }],
-        };
-        NSData *actionBodyData = [NSJSONSerialization dataWithJSONObject:actionBody
-                                                                 options:0 error:nil];
-        if (actionBodyData) {
-            NSMutableURLRequest *actionReq = [NSMutableURLRequest requestWithURL:
-                [NSURL URLWithString:actionURL]];
-            actionReq.HTTPMethod = @"POST";
-            [actionReq setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
-            [actionReq setValue:@"LunaPC/4.0.0(604844871)" forHTTPHeaderField:@"User-Agent"];
-            [self qishuiApplyStubToRequest:actionReq bodyData:actionBodyData];
-            [actionReq setValue:[self qishuiCookieHeaderWithCredentials:credentials]
-                forHTTPHeaderField:@"Cookie"];
-            actionReq.HTTPBody = actionBodyData;
-            NSDictionary *actionResp = [self qishuiHTTP:actionReq];
-            NSInteger actionStatus = [actionResp[@"status"] integerValue];
-            NSString *actionSummary = [self qishuiSanitizedBodySummary:actionResp[@"data"]];
-            CDTLog(@"[qishui] play action trackID=%@ HTTP %ld body=%@",
-                   segment[@"trackID"], (long)actionStatus, actionSummary);
-        }
     }
-    // 结算段另走 played_media 真正计时长通道（applog 只是埋点）。
-    if ([segment[@"kind"] isEqualToString:@"duration"]) {
-        [self sendQishuiPlayedMediaForSegment:segment
+    if ([segment[@"kind"] isEqualToString:@"start"]) {
+        [self sendQishuiPlayActionForSegment:segment
                                  credentials:credentials
                                     deviceID:deviceID];
+    }
+    // 结算段另走 played_media 回传；body 非 0 判被拒、整段留待补，
+    // 不再 HTTP 200 就当已发送（旧判定掩盖服务端拒绝）。
+    if ([segment[@"kind"] isEqualToString:@"duration"]) {
+        BOOL ok = [self sendQishuiPlayedMediaForSegment:segment
+                                            credentials:credentials
+                                               deviceID:deviceID];
+        if (!ok) return @{@"outcome": @1, @"reason": @"played_media 被服务端拒绝，留待补"};
     }
     return @{@"outcome": @0, @"reason": @""};
 }
