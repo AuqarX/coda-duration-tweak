@@ -1,4 +1,6 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.1：汽水补全 /luna/pc/action (action_type=play) 播放计数通道，
+//        played_media 兼容补齐 media_type 字段，applog URL 补带 aid/device_id/user_id
 // 0.6.0：新增酷狗音乐时长同步（grade_info 基线+增量，见酷狗段注释）
 // 0.4.8：设置胶囊检测放宽（真机 score=3 只有设置标题命中、完成与特有
 //        文本全空：标题/完成/特有文本任一强锚点 + presented 即判定），
@@ -55,7 +57,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.0";
+static NSString *const CDTVersion = @"0.6.1";
 
 // ---------------------------------------------------------------- 日志
 
@@ -2710,6 +2712,7 @@ static NSLock *CDTQishuiPendingLock(void) {
         @"played_media": @[@{
             @"media_id": segment[@"trackID"] ?: @"",
             @"type": @"track",
+            @"media_type": @"track",
             @"duration": @([segment[@"duration"] integerValue]),
             @"played_mills": @(cumulative * 1000),
         }],
@@ -2763,8 +2766,17 @@ static NSLock *CDTQishuiPendingLock(void) {
     };
     NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
     if (!bodyData) return @{@"outcome": @2, @"reason": @"applog 组装失败"};
+    NSString *applogURLString = [NSString stringWithFormat:
+        @"https://mcs.zijieapi.com/v1/json?aid=386088&device_id=%@",
+        [deviceID stringByAddingPercentEncodingWithAllowedCharacters:
+            NSCharacterSet.URLQueryAllowedCharacterSet] ?: @""];
+    if (userID.length) {
+        applogURLString = [applogURLString stringByAppendingFormat:@"&user_id=%@",
+            [userID stringByAddingPercentEncodingWithAllowedCharacters:
+                NSCharacterSet.URLQueryAllowedCharacterSet] ?: @""];
+    }
     NSMutableURLRequest *request = [NSMutableURLRequest
-        requestWithURL:[NSURL URLWithString:@"https://mcs.zijieapi.com/v1/json"]];
+        requestWithURL:[NSURL URLWithString:applogURLString]];
     request.HTTPMethod = @"POST";
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [self qishuiApplyStubToRequest:request bodyData:bodyData];
@@ -2844,6 +2856,43 @@ static NSLock *CDTQishuiPendingLock(void) {
                recentOK ? @"已写入" : @"写入失败", segment[@"trackID"],
                recentOK ? @"" : [NSString stringWithFormat:@" HTTP %ld body=%@",
                                    (long)recentStatus, responseBody]);
+
+        // 0.6.1：补全播放计数通道 POST /luna/pc/action（action_type=play，libresoda report.rs）。
+        NSString *actionURL = [NSString stringWithFormat:
+            @"https://api.qishui.com/luna/pc/action?%@",
+            [self qishuiCommonQueryWithDeviceID:deviceID]];
+        NSDictionary *actionBody = @{
+            @"actions": @[@{
+                @"action_type": @"play",
+                @"item_type": @"track",
+                @"item_id": segment[@"trackID"] ?: @"",
+                @"scene_name": @"feed",
+                @"queue_type": @"feed",
+                @"sub_queue_type": @"",
+                @"is_collected": @NO,
+                @"need_report_feed": @NO,
+                @"feed_request_id": @"",
+                @"is_listen_video": @NO,
+            }],
+        };
+        NSData *actionBodyData = [NSJSONSerialization dataWithJSONObject:actionBody
+                                                                 options:0 error:nil];
+        if (actionBodyData) {
+            NSMutableURLRequest *actionReq = [NSMutableURLRequest requestWithURL:
+                [NSURL URLWithString:actionURL]];
+            actionReq.HTTPMethod = @"POST";
+            [actionReq setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
+            [actionReq setValue:@"LunaPC/3.7.0(official)" forHTTPHeaderField:@"User-Agent"];
+            [self qishuiApplyStubToRequest:actionReq bodyData:actionBodyData];
+            [actionReq setValue:[self qishuiCookieHeaderWithCredentials:credentials]
+                forHTTPHeaderField:@"Cookie"];
+            actionReq.HTTPBody = actionBodyData;
+            NSDictionary *actionResp = [self qishuiHTTP:actionReq];
+            NSInteger actionStatus = [actionResp[@"status"] integerValue];
+            NSString *actionSummary = [self qishuiSanitizedBodySummary:actionResp[@"data"]];
+            CDTLog(@"[qishui] play action trackID=%@ HTTP %ld body=%@",
+                   segment[@"trackID"], (long)actionStatus, actionSummary);
+        }
     }
     // 结算段另走 played_media 真正计时长通道（applog 只是埋点）。
     if ([segment[@"kind"] isEqualToString:@"duration"]) {
