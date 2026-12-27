@@ -1,4 +1,8 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.11：签名机地址及时发布——地址源改 AuqarX/Cyanic 的 signer-url
+//        分支（连接器对 coda-duration-tweak 仓 403、只能浏览器手动发，
+//        隧道每小时轮换必迟到；Cyanic 仓连接器可写，watchdog 30 秒
+//        巡检发现轮换即秒级发布）。拉取带防缓存参数绕 raw CDN 缓存。
 // 0.6.10：device_register 端点修正——0.6.9 用 log.zijieapi.com
 //        /service/2/device_register/ 真机 404（TLB）；正确 host 为
 //        log.snssdk.com（字节 applog UriConfig 经典端点，aid=386088
@@ -94,7 +98,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.10";
+static NSString *const CDTVersion = @"0.6.11";
 
 // ---------------------------------------------------------------- 日志
 
@@ -2865,9 +2869,10 @@ static NSLock *CDTQishuiPendingLock(void) {
 }
 
 // 签名机配置固定发布位置：第一行地址、第二行 token（轮换时发新
-// token 覆盖内置默认，插件自动拉取，不用重构建）。
+// token 覆盖内置默认，插件自动拉取，不用重构建）。发在 Cyanic 仓
+// signer-url 分支：连接器对本仓写 403，Cyanic 可写、秒级发布。
 static NSString *const CDTSignerURLSource =
-    @"https://raw.githubusercontent.com/AuqarX/coda-duration-tweak/main/signer-url.txt";
+    @"https://raw.githubusercontent.com/AuqarX/Cyanic/signer-url/signer-url.txt";
 
 // 内置默认 token（分段拼接防随手 grep；公开仓/公开 dylib 里等于公开，
 // 只作签名机低权限门票：签名机只签两条路径+限流，无 Cookie/账号）。
@@ -2904,8 +2909,11 @@ static NSString *CDTBuiltInSignerToken(void) {
     if (!force && now - [defaults doubleForKey:@"cdt.qishuiSignerURLFetchedAt"] < 600)
         return [self qishuiFillBuiltInTokenIfNeeded];
     [defaults setDouble:now forKey:@"cdt.qishuiSignerURLFetchedAt"];
+    // 防缓存参数：raw CDN 缓存约 5 分钟，隧道轮换后不带参数会拉到旧地址。
+    NSString *source = [NSString stringWithFormat:@"%@?t=%lld",
+        CDTSignerURLSource, (long long)now];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:
-        [NSURL URLWithString:CDTSignerURLSource]];
+        [NSURL URLWithString:source]];
     NSDictionary *response = [self qishuiHTTP:req];
     NSData *data = response[@"data"];
     if (response[@"error"] || [response[@"status"] integerValue] != 200
