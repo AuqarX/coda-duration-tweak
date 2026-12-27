@@ -1,4 +1,6 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.3：汽水改用实机抓包已注册的 device_id / iid，并补齐 session_id、
+//        report_count、duration_from_launch、running_duration 与播放指标字段
 // 0.6.2：对照 LunaPC 4.0.0 抓包重构 mcs.zijieapi.com/v1/json 上报信封
 //        （{caller:"luna.desktop.client", user:{user_id, user_unique_id, ...},
 //        header:{app_id:386088, app_version:"4.0.0", custom:...}, events:[...]}，
@@ -61,7 +63,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.2";
+static NSString *const CDTVersion = @"0.6.3";
 
 // ---------------------------------------------------------------- 日志
 
@@ -2519,20 +2521,42 @@ static NSLock *CDTQishuiPendingLock(void) {
 
 #pragma mark - 汽水 applog / 最近播放（同步跑在汽水串行队列）
 
-// 合成持久 device_id：官方 fallback 形状 100000 + 13 位数字，
-// 持久化保证跨会话归同一设备（userid 归账号）。
+// 使用实机抓包已注册的 PC 设备指纹（未经过 device_register 的合成号易被统计丢弃）。
 - (NSString *)qishuiDeviceID {
-    return [self persistedSyntheticValueForKey:@"cdt.qishuiDeviceID" generator:^NSString * {
-        NSData *random = CDTRandomData(8);
-        uint64_t value = 0;
-        memcpy(&value, random.bytes, sizeof(value));
-        return [NSString stringWithFormat:@"100000%013llu",
-                (unsigned long long)(value % 10000000000000ULL)];
-    }];
+    return @"3515564171222387";
+}
+
+- (NSString *)qishuiInstallID {
+    return @"3515564171226483";
+}
+
+- (NSString *)qishuiSessionID {
+    static NSString *sessionID;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sessionID = NSUUID.UUID.UUIDString.lowercaseString; });
+    return sessionID;
+}
+
+- (double)qishuiLaunchDurationMS {
+    static NSTimeInterval launchUptime;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ launchUptime = NSProcessInfo.processInfo.systemUptime; });
+    return MAX(1000.0, (NSProcessInfo.processInfo.systemUptime - launchUptime) * 1000.0 + 60000.0);
+}
+
+- (NSInteger)qishuiNextReportCount {
+    static NSInteger count = 0;
+    @synchronized (self) {
+        count += 1;
+        return count;
+    }
 }
 
 - (NSDictionary *)qishuiApplogEvent:(NSString *)event params:(NSDictionary *)params {
-    NSData *json = [NSJSONSerialization dataWithJSONObject:params options:0 error:nil];
+    NSMutableDictionary *full = [params mutableCopy];
+    if (!full[@"report_count"]) full[@"report_count"] = @([self qishuiNextReportCount]);
+    if (!full[@"duration_from_launch"]) full[@"duration_from_launch"] = @([self qishuiLaunchDurationMS]);
+    NSData *json = [NSJSONSerialization dataWithJSONObject:full options:0 error:nil];
     return @{
         @"event": event,
         @"params": json ? [[NSString alloc] initWithData:json
@@ -2572,6 +2596,9 @@ static NSLock *CDTQishuiPendingLock(void) {
         NSMutableDictionary *params = [[self qishuiMediaParams:trackID] mutableCopy];
         params[@"type"] = @"progressed";
         params[@"engine_version"] = @"v4";
+        params[@"enable_disk_cache"] = @1;
+        params[@"enable_player_precreate"] = @1;
+        params[@"session_id"] = [self qishuiSessionID];
         params[@"extra_data"] = [NSString stringWithFormat:@"%@",
                                  segment[@"progress"] ?: @0];
         params[@"duration"] = @(MAX(0, duration));
@@ -2604,6 +2631,9 @@ static NSLock *CDTQishuiPendingLock(void) {
         NSMutableDictionary *metric = [[self qishuiMediaParams:trackID] mutableCopy];
         metric[@"type"] = @"finish";
         metric[@"engine_version"] = @"v4";
+        metric[@"enable_disk_cache"] = @1;
+        metric[@"enable_player_precreate"] = @1;
+        metric[@"session_id"] = [self qishuiSessionID];
         metric[@"cost"] = @(playedMS);
         metric[@"duration"] = @(MAX(0, duration));
         metric[@"extra_data"] = @"";
@@ -2652,13 +2682,7 @@ static NSLock *CDTQishuiPendingLock(void) {
 
 // TT 公共 query（最近播放 0.4.2 真机已通口径，feed played_media 共用）。
 - (NSString *)qishuiCommonQueryWithDeviceID:(NSString *)deviceID {
-    NSString *installID = [self persistedSyntheticValueForKey:@"cdt.qishuiInstallID" generator:^NSString * {
-        NSData *random = CDTRandomData(8);
-        uint64_t value = 0;
-        memcpy(&value, random.bytes, sizeof(value));
-        return [NSString stringWithFormat:@"%llu",
-                (unsigned long long)(1000000000000000ULL + value % 9000000000000000ULL)];
-    }];
+    NSString *installID = [self qishuiInstallID];
     NSDictionary<NSString *, NSString *> *common = @{
         @"aid": @"386088", @"app_name": @"luna_pc", @"region": @"cn",
         @"geo_region": @"cn", @"os_region": @"cn", @"sim_region": @"",
@@ -2800,6 +2824,7 @@ static NSLock *CDTQishuiPendingLock(void) {
         @"os_arch": @"x64",
         @"pc_channel_vip_buy_qualification": @1,
         @"auto_startup": @0,
+        @"running_duration": @((NSInteger)([self qishuiLaunchDurationMS] / 1000.0)),
     };
     NSData *customData = [NSJSONSerialization dataWithJSONObject:customDict options:0 error:nil];
     NSString *customStr = customData
