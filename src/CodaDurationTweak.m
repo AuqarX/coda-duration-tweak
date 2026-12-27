@@ -1,4 +1,10 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.8：汽水 device_id 16 位全链路对齐——旧合成 device_id 是
+//        19 位（100000+13 位），签名机 worker 只认 16 位、被忽略后
+//        用占位 deviceId 签名，签名绑的设备与请求 URL/applog 不一致，
+//        服务端静默丢时长。改 16 位持久值，URL device_id/iid/fp、
+//        applog device_id/install_id、签名 payload deviceId（签名机
+//        据此/URL re-init）全链路同一值；旧 19 位存量自动迁移。
 // 0.6.7：token 自动填入——登录汽水且汽水时长开关开时，内置默认
 //        token 自动填入面板/存本机，不用手动填；signer-url.txt
 //        第二行可发轮换后的新 token 覆盖（取签 401 强制刷新重试），
@@ -73,7 +79,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.7";
+static NSString *const CDTVersion = @"0.6.8";
 
 // ---------------------------------------------------------------- 日志
 
@@ -2532,16 +2538,33 @@ static NSLock *CDTQishuiPendingLock(void) {
 
 #pragma mark - 汽水 applog / 最近播放（同步跑在汽水串行队列）
 
-// 合成持久 device_id：官方 fallback 形状 100000 + 13 位数字，
-// 持久化保证跨会话归同一设备（userid 归账号）。
+// 合成持久 device_id：16 位数字（首位非零）。签名机 worker 只认
+// ^\d{16}$ 并据此 re-init bdms，旧 19 位（100000+13 位）会被忽略、
+// 签名绑占位设备，与 URL/applog 设备不一致致服务端静默丢时长。
+// 全链路同一值：URL device_id/iid/fp、applog device_id/install_id、
+// 签名 payload deviceId。存量非 16 位自动迁移并覆盖持久化。
 - (NSString *)qishuiDeviceID {
-    return [self persistedSyntheticValueForKey:@"cdt.qishuiDeviceID" generator:^NSString * {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *existing = [defaults stringForKey:@"cdt.qishuiDeviceID"] ?: @"";
+    NSCharacterSet *nonDigit = NSCharacterSet.decimalDigitCharacterSet.invertedSet;
+    BOOL valid = existing.length == 16
+        && ![existing hasPrefix:@"0"]
+        && [existing rangeOfCharacterFromSet:nonDigit].location == NSNotFound;
+    if (!valid) {
         NSData *random = CDTRandomData(8);
         uint64_t value = 0;
         memcpy(&value, random.bytes, sizeof(value));
-        return [NSString stringWithFormat:@"100000%013llu",
-                (unsigned long long)(value % 10000000000000ULL)];
-    }];
+        existing = [NSString stringWithFormat:@"%llu",
+            (unsigned long long)(1000000000000000ULL
+                                 + value % 9000000000000000ULL)];
+        [defaults setObject:existing forKey:@"cdt.qishuiDeviceID"];
+        CDTLog(@"[qishui] device_id 已迁移为 16 位全链路对齐");
+    }
+    // install_id/iid 与 device_id 同值，旧独立 installID 一并对齐覆盖。
+    if (![[defaults stringForKey:@"cdt.qishuiInstallID"] ?: @""
+            isEqualToString:existing])
+        [defaults setObject:existing forKey:@"cdt.qishuiInstallID"];
+    return existing;
 }
 
 - (NSDictionary *)qishuiApplogEvent:(NSString *)event params:(NSDictionary *)params {
@@ -2642,17 +2665,11 @@ static NSLock *CDTQishuiPendingLock(void) {
 
 // TT 公共 query（最近播放 0.4.2 真机已通口径，feed played_media 共用）。
 - (NSString *)qishuiCommonQueryWithDeviceID:(NSString *)deviceID {
-    NSString *installID = [self persistedSyntheticValueForKey:@"cdt.qishuiInstallID" generator:^NSString * {
-        NSData *random = CDTRandomData(8);
-        uint64_t value = 0;
-        memcpy(&value, random.bytes, sizeof(value));
-        return [NSString stringWithFormat:@"%llu",
-                (unsigned long long)(1000000000000000ULL + value % 9000000000000000ULL)];
-    }];
+    // iid/fp 与 device_id 同一 16 位值（全链路对齐，见 qishuiDeviceID）。
     NSDictionary<NSString *, NSString *> *common = @{
         @"aid": @"386088", @"app_name": @"luna_pc", @"region": @"cn",
         @"geo_region": @"cn", @"os_region": @"cn", @"sim_region": @"",
-        @"device_id": deviceID, @"cdid": @"", @"iid": installID,
+        @"device_id": deviceID, @"cdid": @"", @"iid": deviceID,
         @"version_name": @"4.0.0", @"version_code": @"40000000",
         @"channel": @"official", @"build_mode": @"master",
         @"network_carrier": @"", @"ac": @"wifi",
@@ -2813,10 +2830,13 @@ static NSString *CDTBuiltInSignerToken(void) {
     while ([base hasSuffix:@"/"]) base = [base substringToIndex:base.length - 1];
     NSString *body = [[NSString alloc] initWithData:bodyData
                                            encoding:NSUTF8StringEncoding] ?: @"";
+    // deviceId 与 URL device_id 同一 16 位值，签名机据此 re-init bdms，
+    // 签名绑的设备与请求/applog 一致（旧 19 位被 worker 忽略用占位）。
     NSDictionary *payload = @{
         @"url": request.URL.absoluteString ?: @"",
         @"ua": [request valueForHTTPHeaderField:@"User-Agent"] ?: @"",
         @"body": body,
+        @"deviceId": [self qishuiDeviceID],
     };
     NSData *payloadData = [NSJSONSerialization dataWithJSONObject:payload
                                                           options:0 error:nil];
@@ -2849,9 +2869,10 @@ static NSString *CDTBuiltInSignerToken(void) {
             && [headers[name] isKindOfClass:[NSString class]])
             [request setValue:headers[name] forHTTPHeaderField:name];
     }
-    CDTLog(@"[qishui] 已取签名 helios=%lu medusa=%lu",
+    CDTLog(@"[qishui] 已取签名 helios=%lu medusa=%lu device_id=%lu位",
            (unsigned long)[headers[@"X-Helios"] length],
-           (unsigned long)[headers[@"X-Medusa"] length]);
+           (unsigned long)[headers[@"X-Medusa"] length],
+           (unsigned long)[self qishuiDeviceID].length);
     return YES;
 }
 
@@ -3014,13 +3035,7 @@ static NSString *CDTBuiltInSignerToken(void) {
     // 真机总时长没涨第一嫌疑即此。身份归属靠 Cookie 头带账号。
     // 官方 MCS envelope 带 user/header 身份归属；无身份 batch 服务端
     // 只能当匿名埋点，总时长不归账号（真机 0.4.8/0.6.0 不涨根因）。
-    NSString *installID = [self persistedSyntheticValueForKey:@"cdt.qishuiInstallID" generator:^NSString * {
-        NSData *random = CDTRandomData(8);
-        uint64_t value = 0;
-        memcpy(&value, random.bytes, sizeof(value));
-        return [NSString stringWithFormat:@"%llu",
-                (unsigned long long)(1000000000000000ULL + value % 9000000000000000ULL)];
-    }];
+    // applog install_id 与 device_id 同一 16 位值（全链路对齐）。
     NSDictionary *body = @{
         @"caller": @"luna.desktop.client",
         @"user": @{
@@ -3032,7 +3047,7 @@ static NSString *CDTBuiltInSignerToken(void) {
             @"app_id": @386088, @"app_channel": @"official",
             @"app_version": @"4.0.0", @"os_name": @"windows",
             @"os_version": @"10.0.22631", @"device_id": deviceID,
-            @"install_id": installID, @"resolution": @"1707x1067",
+            @"install_id": deviceID, @"resolution": @"1707x1067",
             @"custom": @{},
         },
         @"events": [self qishuiEventsForSegment:segment],
