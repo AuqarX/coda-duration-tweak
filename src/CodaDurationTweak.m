@@ -1,4 +1,14 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.9：修回真机 0.6.3 参数——0.6.4 合入签名机时以 0.6.0 旧源码
+//        为底，覆盖了 0.6.3 已改好的真机形态：device_id/install_id
+//        是未注册的本地合成号（0.6.3 为真机注册号，字节后台丢弃
+//        未注册设备时长）、applog user_type 退回 1（真机 12）、
+//        header.custom 退回空 dict（真机为 13 键 JSON 字符串）、
+//        applog 重新带 Cookie（真机不带）。本版逐项修回：首次
+//        device_register 注册拿 device_id/install_id 持久化（每用户
+//        本机注册，不写死共用）、user_type=12、custom 全量、
+//        applog 不带 Cookie、events/mediaParams/session_id/
+//        report_count/usage_statistics 全量对齐 0.6.3 反汇编。
 // 0.6.8：汽水 device_id 16 位全链路对齐——旧合成 device_id 是
 //        19 位（100000+13 位），签名机 worker 只认 16 位、被忽略后
 //        用占位 deviceId 签名，签名绑的设备与请求 URL/applog 不一致，
@@ -79,7 +89,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.8";
+static NSString *const CDTVersion = @"0.6.9";
 
 // ---------------------------------------------------------------- 日志
 
@@ -2538,14 +2548,14 @@ static NSLock *CDTQishuiPendingLock(void) {
 
 #pragma mark - 汽水 applog / 最近播放（同步跑在汽水串行队列）
 
-// 合成持久 device_id：16 位数字（首位非零）。签名机 worker 只认
-// ^\d{16}$ 并据此 re-init bdms，旧 19 位（100000+13 位）会被忽略、
-// 签名绑占位设备，与 URL/applog 设备不一致致服务端静默丢时长。
-// 全链路同一值：URL device_id/iid/fp、applog device_id/install_id、
-// 签名 payload deviceId。存量非 16 位自动迁移并覆盖持久化。
-- (NSString *)qishuiDeviceID {
+// device_id/install_id：真机 0.6.3 为 device_register 注册号，未注册
+// 的本地合成号字节后台直接丢弃时长。首次使用走 device_register
+// 注册（见 qishuiEnsureDeviceRegistered），注册号持久化本机、每用户
+// 各自注册，不写死共用。注册前先给合成占位保证字段形态，注册成功
+// 后覆盖。iid=install_id、fp=device_id（0.6.3 common query 口径）。
+- (NSString *)qishuiSyntheticIDForKey:(NSString *)key {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSString *existing = [defaults stringForKey:@"cdt.qishuiDeviceID"] ?: @"";
+    NSString *existing = [defaults stringForKey:key] ?: @"";
     NSCharacterSet *nonDigit = NSCharacterSet.decimalDigitCharacterSet.invertedSet;
     BOOL valid = existing.length == 16
         && ![existing hasPrefix:@"0"]
@@ -2557,18 +2567,54 @@ static NSLock *CDTQishuiPendingLock(void) {
         existing = [NSString stringWithFormat:@"%llu",
             (unsigned long long)(1000000000000000ULL
                                  + value % 9000000000000000ULL)];
-        [defaults setObject:existing forKey:@"cdt.qishuiDeviceID"];
-        CDTLog(@"[qishui] device_id 已迁移为 16 位全链路对齐");
+        [defaults setObject:existing forKey:key];
     }
-    // install_id/iid 与 device_id 同值，旧独立 installID 一并对齐覆盖。
-    if (![[defaults stringForKey:@"cdt.qishuiInstallID"] ?: @""
-            isEqualToString:existing])
-        [defaults setObject:existing forKey:@"cdt.qishuiInstallID"];
     return existing;
 }
 
+- (NSString *)qishuiDeviceID {
+    return [self qishuiSyntheticIDForKey:@"cdt.qishuiDeviceID"];
+}
+
+- (NSString *)qishuiInstallID {
+    return [self qishuiSyntheticIDForKey:@"cdt.qishuiInstallID"];
+}
+
+// applog session_id：每进程一个 UUID（0.6.3 口径）。
+- (NSString *)qishuiSessionID {
+    static NSString *sessionID = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sessionID = NSUUID.UUID.UUIDString; });
+    return sessionID;
+}
+
+// 进程启动时刻（duration_from_launch / running_duration 用）。
+- (NSTimeInterval)qishuiLaunchUptime {
+    static NSTimeInterval launch = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ launch = NSProcessInfo.processInfo.systemUptime; });
+    return launch;
+}
+
+- (double)qishuiLaunchDurationMS {
+    double elapsed = NSProcessInfo.processInfo.systemUptime
+        - [self qishuiLaunchUptime];
+    return MAX(elapsed, 0) * 1000.0 + 1000.0;
+}
+
+// applog report_count：每进程递增计数（0.6.3 口径）。
+- (NSInteger)qishuiNextReportCount {
+    static NSInteger count = 0;
+    @synchronized (self) { return ++count; }
+}
+
 - (NSDictionary *)qishuiApplogEvent:(NSString *)event params:(NSDictionary *)params {
-    NSData *json = [NSJSONSerialization dataWithJSONObject:params options:0 error:nil];
+    NSMutableDictionary *full = [params mutableCopy];
+    if (!full[@"report_count"])
+        full[@"report_count"] = @([self qishuiNextReportCount]);
+    if (!full[@"duration_from_launch"])
+        full[@"duration_from_launch"] = @([self qishuiLaunchDurationMS]);
+    NSData *json = [NSJSONSerialization dataWithJSONObject:full options:0 error:nil];
     return @{
         @"event": event,
         @"params": json ? [[NSString alloc] initWithData:json
@@ -2578,7 +2624,16 @@ static NSLock *CDTQishuiPendingLock(void) {
 }
 
 - (NSDictionary *)qishuiMediaParams:(NSString *)trackID {
-    return @{@"group_type": @"track", @"group_id": trackID, @"media_type": @"track"};
+    // 0.6.3 真机全量（反汇编核对）。
+    return @{
+        @"group_type": @"track", @"group_id": trackID ?: @"",
+        @"media_type": @"track", @"scene_name": @"track_reco",
+        @"page": @"track_reco", @"queue_type": @"daily_mix",
+        @"is_red_collected": @0, @"media_start_play_mode": @"loop",
+        @"play_action_type": @"next", @"risk_result": @0,
+        @"is_preview": @0, @"track_quality": @"highest",
+        @"user_selected_quality": @"highest",
+    };
 }
 
 // 一段对应的 applog 事件组（字段对照 libresoda report.rs）。
@@ -2593,6 +2648,10 @@ static NSLock *CDTQishuiPendingLock(void) {
     if ([kind isEqualToString:@"progress"]) {
         NSMutableDictionary *params = [[self qishuiMediaParams:trackID] mutableCopy];
         params[@"type"] = @"progressed";
+        params[@"engine_version"] = @"v4";
+        params[@"enable_disk_cache"] = @1;
+        params[@"enable_player_precreate"] = @1;
+        params[@"session_id"] = [self qishuiSessionID];
         params[@"extra_data"] = [NSString stringWithFormat:@"%@",
                                  segment[@"progress"] ?: @0];
         params[@"duration"] = @(MAX(0, duration));
@@ -2625,11 +2684,23 @@ static NSLock *CDTQishuiPendingLock(void) {
         NSMutableDictionary *metric = [[self qishuiMediaParams:trackID] mutableCopy];
         metric[@"type"] = @"finish";
         metric[@"engine_version"] = @"v4";
+        metric[@"enable_disk_cache"] = @1;
+        metric[@"enable_player_precreate"] = @1;
+        metric[@"session_id"] = [self qishuiSessionID];
         metric[@"cost"] = @(playedMS);
         metric[@"duration"] = @(MAX(0, duration));
         metric[@"extra_data"] = @"";
         [events addObject:[self qishuiApplogEvent:@"player_metrics" params:metric]];
     }
+    // 0.6.3：duration 段尾随 usage_statistics tick。
+    long long nowMS = (long long)(NSDate.date.timeIntervalSince1970 * 1000);
+    [events addObject:[self qishuiApplogEvent:@"usage_statistics" params:@{
+        @"type": @"tick",
+        @"datetime": [NSString stringWithFormat:@"%lld", nowMS],
+        @"foreground_duration": @(playedMS),
+        @"background_duration": @0,
+        @"duration": @(playedMS),
+    }]];
     return events;
 }
 
@@ -2663,13 +2734,89 @@ static NSLock *CDTQishuiPendingLock(void) {
 }
 
 
+// device_register：未注册的合成 device_id 字节后台丢弃时长，首次
+// 发送前注册拿真 device_id/install_id 持久化（每用户本机注册）。
+// 已注册直接返回 YES；注册失败返回 NO，段留待补下次重试。
+- (BOOL)qishuiEnsureDeviceRegistered {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults boolForKey:@"cdt.qishuiDeviceRegistered"]) return YES;
+    NSDictionary *header = @{
+        @"app_id": @386088, @"app_name": @"luna_pc",
+        @"app_channel": @"master", @"channel": @"master",
+        @"pc_channel": @"official", @"app_version": @"4.0.0",
+        @"version_code": @40000000, @"os_name": @"windows",
+        @"os_version": @"10.0.22631", @"device_platform": @"windows",
+        @"device_type": @"Windows", @"resolution": @"1707x1067",
+        @"device_id": @0, @"install_id": @0,
+        @"cdid": NSUUID.UUID.UUIDString,
+        @"openudid": [self qishuiDeviceID],
+        @"clientudid": NSUUID.UUID.UUIDString,
+        @"tz_name": NSTimeZone.localTimeZone.name ?: @"Asia/Shanghai",
+        @"region": @"cn", @"ac": @"wifi",
+    };
+    NSDictionary *body = @{
+        @"header": header,
+        @"gen_time": @((long long)(NSDate.date.timeIntervalSince1970 * 1000)),
+    };
+    NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    if (!bodyData) return NO;
+    NSString *url = [NSString stringWithFormat:
+        @"https://log.zijieapi.com/service/2/device_register/?%@",
+        [self qishuiCommonQueryWithDeviceID:@"0"]];
+    NSMutableURLRequest *request = [NSMutableURLRequest
+        requestWithURL:[NSURL URLWithString:url]];
+    request.HTTPMethod = @"POST";
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"LunaPC/4.0.0(604844871)" forHTTPHeaderField:@"User-Agent"];
+    request.HTTPBody = bodyData;
+    NSDictionary *response = [self qishuiHTTP:request];
+    NSInteger status = [response[@"status"] integerValue];
+    id parsed = [response[@"data"] length]
+        ? [NSJSONSerialization JSONObjectWithData:response[@"data"]
+                                          options:0 error:nil] : nil;
+    NSString *deviceID = nil;
+    NSString *installID = nil;
+    if ([parsed isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)parsed;
+        for (NSString *key in @[@"device_id_str", @"device_id"]) {
+            id value = dict[key];
+            if ([value isKindOfClass:[NSString class]] && [value length])
+                deviceID = value;
+            else if ([value isKindOfClass:[NSNumber class]]
+                     && [value longLongValue] > 0)
+                deviceID = [value stringValue];
+            if (deviceID) break;
+        }
+        for (NSString *key in @[@"install_id_str", @"install_id"]) {
+            id value = dict[key];
+            if ([value isKindOfClass:[NSString class]] && [value length])
+                installID = value;
+            else if ([value isKindOfClass:[NSNumber class]]
+                     && [value longLongValue] > 0)
+                installID = [value stringValue];
+            if (installID) break;
+        }
+    }
+    if (!deviceID.length || !installID.length) {
+        CDTLog(@"[qishui] device_register 失败 HTTP %ld body=%@，段留待补",
+               (long)status, [self qishuiSanitizedBodySummary:response[@"data"]]);
+        return NO;
+    }
+    [defaults setObject:deviceID forKey:@"cdt.qishuiDeviceID"];
+    [defaults setObject:installID forKey:@"cdt.qishuiInstallID"];
+    [defaults setBool:YES forKey:@"cdt.qishuiDeviceRegistered"];
+    CDTLog(@"[qishui] device_register 成功 device_id=%@位 install_id=%@位",
+           @(deviceID.length), @(installID.length));
+    return YES;
+}
+
 // TT 公共 query（最近播放 0.4.2 真机已通口径，feed played_media 共用）。
 - (NSString *)qishuiCommonQueryWithDeviceID:(NSString *)deviceID {
-    // iid/fp 与 device_id 同一 16 位值（全链路对齐，见 qishuiDeviceID）。
+    // iid=install_id、fp=device_id（0.6.3 真机口径，注册号）。
     NSDictionary<NSString *, NSString *> *common = @{
         @"aid": @"386088", @"app_name": @"luna_pc", @"region": @"cn",
         @"geo_region": @"cn", @"os_region": @"cn", @"sim_region": @"",
-        @"device_id": deviceID, @"cdid": @"", @"iid": deviceID,
+        @"device_id": deviceID, @"cdid": @"", @"iid": [self qishuiInstallID],
         @"version_name": @"4.0.0", @"version_code": @"40000000",
         @"channel": @"official", @"build_mode": @"master",
         @"network_carrier": @"", @"ac": @"wifi",
@@ -2918,7 +3065,7 @@ static NSString *CDTBuiltInSignerToken(void) {
     NSDictionary *body = @{
         @"played_media": @[@{
             @"media_id": segment[@"trackID"] ?: @"",
-            @"type": @"track",
+            @"type": @"track", @"media_type": @"track",
             @"duration": @([segment[@"duration"] integerValue]),
             @"played_mills": @(cumulative * 1000),
         }],
@@ -2973,11 +3120,13 @@ static NSString *CDTBuiltInSignerToken(void) {
 - (BOOL)sendQishuiPlayActionForSegment:(NSDictionary *)segment
                            credentials:(NSDictionary<NSString *, NSString *> *)credentials
                               deviceID:(NSString *)deviceID {
+    // 0.6.3 真机平铺字段（无 feed 嵌套 dict）。
     NSDictionary *body = @{@"actions": @[@{
         @"action_type": @"play", @"item_type": @"track",
         @"item_id": segment[@"trackID"] ?: @"",
-        @"feed": @{@"sub_queue_type": @"daily_mix"},
-        @"is_collected": @NO, @"need_report_feed": @YES,
+        @"scene_name": @"feed", @"queue_type": @"feed",
+        @"sub_queue_type": @"",
+        @"is_collected": @NO, @"need_report_feed": @NO,
         @"feed_request_id": @"", @"is_listen_video": @NO,
     }]};
     NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
@@ -3028,6 +3177,9 @@ static NSString *CDTBuiltInSignerToken(void) {
     if (!cookie.length && !userID.length) {
         return @{@"outcome": @1, @"reason": @"汽水凭证不可用（未登录）"};
     }
+    if (![self qishuiEnsureDeviceRegistered]) {
+        return @{@"outcome": @1, @"reason": @"汽水 device_register 未成功"};
+    }
     NSString *deviceID = [self qishuiDeviceID];
     // 0.4.7：官方 Slardar batch envelope（libresoda applog_body）：
     // {ev_type:batch,list:[events]}。旧 {caller,user,header,events}
@@ -3036,19 +3188,41 @@ static NSString *CDTBuiltInSignerToken(void) {
     // 官方 MCS envelope 带 user/header 身份归属；无身份 batch 服务端
     // 只能当匿名埋点，总时长不归账号（真机 0.4.8/0.6.0 不涨根因）。
     // applog install_id 与 device_id 同一 16 位值（全链路对齐）。
+    // 0.6.3 真机 envelope（反汇编核对）：user_type=12、custom 为
+    // 13 键 JSON 字符串、header 带 channel/pc_channel、无 install_id。
+    BOOL isPlaying = ![segment[@"kind"] isEqualToString:@"duration"]
+        || ![segment[@"final"] boolValue];
+    NSDictionary *custom = @{
+        @"pc_channel": @"official", @"scale_factor": @1.5,
+        @"readable_os_version": @"10",
+        @"is_playing": @(isPlaying), @"is_background": @0,
+        @"background_type": @"foreground",
+        @"user_login_status": @1, @"user_vip_status": @"",
+        @"network_type": @"", @"os_arch": @"x64",
+        @"pc_channel_vip_buy_qualification": @1,
+        @"auto_startup": @0,
+        @"running_duration": @((long long)([self qishuiLaunchDurationMS] / 1000)),
+    };
+    NSData *customData = [NSJSONSerialization dataWithJSONObject:custom
+                                                         options:0 error:nil];
+    NSString *customJSON = customData
+        ? [[NSString alloc] initWithData:customData
+                                encoding:NSUTF8StringEncoding] : @"{}";
     NSDictionary *body = @{
         @"caller": @"luna.desktop.client",
         @"user": @{
-            @"user_unique_id": userID, @"user_type": @1,
-            @"user_id": @([userID longLongValue]),
+            @"user_unique_id": deviceID, @"user_type": @12,
+            @"user_id": userID,
             @"user_is_auth": @YES, @"user_is_login": @YES,
+            @"device_id": deviceID,
         },
         @"header": @{
-            @"app_id": @386088, @"app_channel": @"official",
+            @"app_id": @386088, @"app_channel": @"master",
+            @"channel": @"master", @"pc_channel": @"official",
             @"app_version": @"4.0.0", @"os_name": @"windows",
-            @"os_version": @"10.0.22631", @"device_id": deviceID,
-            @"install_id": deviceID, @"resolution": @"1707x1067",
-            @"custom": @{},
+            @"os_version": @"10.0.22631",
+            @"resolution": @"1707x1067",
+            @"custom": customJSON,
         },
         @"events": [self qishuiEventsForSegment:segment],
     };
@@ -3061,8 +3235,7 @@ static NSString *CDTBuiltInSignerToken(void) {
     [request setValue:@"Cronet/TTNetVersion:992a646e 2026-06-12 QuicVersion:40cc763c 2025-07-01"
         forHTTPHeaderField:@"User-Agent"];
     [self qishuiApplyStubToRequest:request bodyData:bodyData];
-    NSString *applogCookie = [self qishuiCookieHeaderWithCredentials:credentials];
-    if (applogCookie.length) [request setValue:applogCookie forHTTPHeaderField:@"Cookie"];
+    // 0.6.3 真机 applog 不带 Cookie，身份靠 user/device_id 归属。
     request.HTTPBody = bodyData;
     NSDictionary *response = [self qishuiHTTP:request];
     if (response[@"error"]) {
