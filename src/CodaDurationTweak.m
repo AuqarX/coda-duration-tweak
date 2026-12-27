@@ -1,4 +1,13 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.7：token 自动填入——登录汽水且汽水时长开关开时，内置默认
+//        token 自动填入面板/存本机，不用手动填；signer-url.txt
+//        第二行可发轮换后的新 token 覆盖（取签 401 强制刷新重试），
+//        轮换不用重构建。内置/公开 token 等于公开：签名机只签
+//        song-tab/action 两路径 + 限流，拿不到 Cookie/账号，
+//        被滥用时轮换 token 即可（旧 token 服务端保留宽限期）。
+// 0.6.6：签名机地址自动更新——固定位置 signer-url.txt 只发地址
+//        不发 token，插件启动/取签失败拉取校验（https+Pinggy 后缀）
+//        后自动填入，token 只填一次存本机。
 // 0.6.5：汽水接外部签名机——song-tab/action 发前先向签名服务取
 //        x-helios/x-medusa（URL 带 aid=386088，body 原文送签，
 //        Cookie 不出手机）；签名地址/token 在面板汽水卡下填写存
@@ -64,7 +73,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.5";
+static NSString *const CDTVersion = @"0.6.7";
 
 // ---------------------------------------------------------------- 日志
 
@@ -460,6 +469,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (NSString *)statusSummary;
 - (void)recordStatsPlatform:(NSString *)platform seconds:(NSInteger)seconds trackKey:(NSString *)trackKey;
 - (NSDictionary *)statsForPlatform:(NSString *)platform;
+- (void)qishuiAutoFillSignerConfigWithCompletion:(void (^)(void))completion;
 @end
 
 @interface CDTObserver ()
@@ -2676,16 +2686,128 @@ static NSLock *CDTQishuiPendingLock(void) {
     return cookieHeader;
 }
 
+// 签名机配置固定发布位置：第一行地址、第二行 token（轮换时发新
+// token 覆盖内置默认，插件自动拉取，不用重构建）。
+static NSString *const CDTSignerURLSource =
+    @"https://raw.githubusercontent.com/AuqarX/coda-duration-tweak/main/signer-url.txt";
+
+// 内置默认 token（分段拼接防随手 grep；公开仓/公开 dylib 里等于公开，
+// 只作签名机低权限门票：签名机只签两条路径+限流，无 Cookie/账号）。
+static NSString *CDTBuiltInSignerToken(void) {
+    return [NSString stringWithFormat:@"%@%@%@",
+        @"12a43d3b4a940156", @"2721cf3070447090", @"2954805fdf0cda29"];
+}
+
+// 已登录汽水判定：savedAccounts qishui 凭证含 cookie/sessionid/userid 任一。
+- (BOOL)qishuiLoggedIn {
+    NSDictionary<NSString *, NSString *> *cred = [self credentialsForProvider:@"qishui"];
+    return cred[@"cookie"].length || cred[@"sessionid"].length || cred[@"userid"].length;
+}
+
+// 登录汽水 + 汽水开关开时自动填 token（面板/取签共用）：配置拉不到
+// 时用内置默认填入存本机。返回是否新填入。
+- (BOOL)qishuiFillBuiltInTokenIfNeeded {
+    if (!CDTQishuiSyncEnabled() || ![self qishuiLoggedIn]) return NO;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults stringForKey:@"cdt.qishuiSignerToken"].length) return NO;
+    [defaults setObject:CDTBuiltInSignerToken() forKey:@"cdt.qishuiSignerToken"];
+    CDTLog(@"[qishui] 签名机 token 已自动填入");
+    return YES;
+}
+
+// 拉最新签名机地址+token 并校验后填入（节流 10 分钟，force 跳过）。
+// 地址校验：https、Pinggy 后缀、无 user/pass/端口/路径、长度上限，
+// 防地址源被篡改把 token 发给假签名机。token 只在已登录汽水且
+// 开关开时自动填入；overwriteToken=YES（取签 401/失败轮换重试）
+// 时覆盖旧 token，否则只填空缺、保留手动填的值。返回是否变化。
+- (BOOL)qishuiRefreshSignerConfigForce:(BOOL)force overwriteToken:(BOOL)overwriteToken {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (!force && now - [defaults doubleForKey:@"cdt.qishuiSignerURLFetchedAt"] < 600)
+        return [self qishuiFillBuiltInTokenIfNeeded];
+    [defaults setDouble:now forKey:@"cdt.qishuiSignerURLFetchedAt"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:CDTSignerURLSource]];
+    NSDictionary *response = [self qishuiHTTP:req];
+    NSData *data = response[@"data"];
+    if (response[@"error"] || [response[@"status"] integerValue] != 200
+        || !data.length || data.length > 512)
+        return [self qishuiFillBuiltInTokenIfNeeded];
+    NSString *text = [[NSString alloc] initWithData:data
+                                           encoding:NSUTF8StringEncoding] ?: @"";
+    NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSMutableArray<NSString *> *fields = [NSMutableArray array];
+    for (NSString *line in lines) if (line.length) [fields addObject:line];
+    NSString *candidate = fields.firstObject ?: @"";
+    NSURL *url = [NSURL URLWithString:candidate];
+    NSString *host = url.host.lowercaseString ?: @"";
+    BOOL hostOK = [host hasSuffix:@".run.pinggy-free.link"]
+        || [host hasSuffix:@".pinggy.link"];
+    if (![url.scheme.lowercaseString isEqualToString:@"https"] || !hostOK
+        || url.user.length || url.password.length || url.port
+        || (url.path.length && ![url.path isEqualToString:@"/"])) {
+        CDTLog(@"[qishui] 签名机地址校验未过，忽略");
+        return [self qishuiFillBuiltInTokenIfNeeded];
+    }
+    BOOL changed = NO;
+    NSString *clean = [NSString stringWithFormat:@"https://%@", host];
+    if (![clean isEqualToString:[defaults stringForKey:@"cdt.qishuiSignerURL"] ?: @""]) {
+        [defaults setObject:clean forKey:@"cdt.qishuiSignerURL"];
+        CDTLog(@"[qishui] 签名机地址已自动更新");
+        changed = YES;
+    }
+    NSString *remoteToken = fields.count > 1 ? fields[1] : @"";
+    NSCharacterSet *tokenBad = [NSCharacterSet characterSetWithCharactersInString:
+        @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"].invertedSet;
+    BOOL tokenOK = remoteToken.length >= 16 && remoteToken.length <= 128
+        && [remoteToken rangeOfCharacterFromSet:tokenBad].location == NSNotFound;
+    if (tokenOK && CDTQishuiSyncEnabled() && [self qishuiLoggedIn]) {
+        NSString *oldToken = [defaults stringForKey:@"cdt.qishuiSignerToken"] ?: @"";
+        if (![remoteToken isEqualToString:oldToken]
+            && (overwriteToken || !oldToken.length)) {
+            [defaults setObject:remoteToken forKey:@"cdt.qishuiSignerToken"];
+            CDTLog(@"[qishui] 签名机 token 已自动填入");
+            changed = YES;
+        }
+    }
+    if ([self qishuiFillBuiltInTokenIfNeeded]) changed = YES;
+    return changed;
+}
+
+// 面板/开关触发：后台拉配置自动填地址+token，完成回主线程刷新面板。
+- (void)qishuiAutoFillSignerConfigWithCompletion:(void (^)(void))completion {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [self qishuiRefreshSignerConfigForce:YES overwriteToken:NO];
+        if (completion) dispatch_async(dispatch_get_main_queue(), completion);
+    });
+}
+
 // 外部签名机（云电脑 Wine+bdms）：只送 {url,ua,body}，Cookie 不出手机。
-// 地址/token 面板填写；未配置或失败返回 NO，调用方整段留待补。
+// 地址/token 自动拉取填入（登录汽水+开关开）；失败返回 NO 留待补。
 - (BOOL)qishuiApplySignatureToRequest:(NSMutableURLRequest *)request
                              bodyData:(NSData *)bodyData {
+    return [self qishuiApplySignatureToRequest:request bodyData:bodyData retried:NO];
+}
+
+- (BOOL)qishuiApplySignatureToRequest:(NSMutableURLRequest *)request
+                             bodyData:(NSData *)bodyData
+                              retried:(BOOL)retried {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSString *base = [[defaults stringForKey:@"cdt.qishuiSignerURL"] ?: @""
         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSString *token = [defaults stringForKey:@"cdt.qishuiSignerToken"] ?: @"";
-    if (!base.length || !token.length) {
-        CDTLog(@"[qishui] 签名机未配置（面板汽水卡下填地址/token），留待补");
+    if ((!token.length || !base.length) && !retried) {
+        // 登录汽水+开关开时自动填 token/地址，再重试一次。
+        [self qishuiRefreshSignerConfigForce:YES overwriteToken:NO];
+        return [self qishuiApplySignatureToRequest:request bodyData:bodyData retried:YES];
+    }
+    if (!token.length) {
+        CDTLog(@"[qishui] 签名机 token 未自动填入（未登录汽水或开关关），留待补");
+        return NO;
+    }
+    if (!base.length) {
+        CDTLog(@"[qishui] 签名机地址未取到，留待补");
         return NO;
     }
     while ([base hasSuffix:@"/"]) base = [base substringToIndex:base.length - 1];
@@ -2716,6 +2838,10 @@ static NSLock *CDTQishuiPendingLock(void) {
         || ![headers isKindOfClass:[NSDictionary class]]
         || ![headers[@"X-Helios"] length] || ![headers[@"X-Medusa"] length]) {
         CDTLog(@"[qishui] 取签名失败 HTTP %ld，留待补", (long)status);
+        // 地址/token 可能已轮换：强制拉新配置覆盖，变了立即重试一次。
+        if (!retried && [self qishuiRefreshSignerConfigForce:YES overwriteToken:YES])
+            return [self qishuiApplySignatureToRequest:request
+                                              bodyData:bodyData retried:YES];
         return NO;
     }
     for (NSString *name in headers) {
@@ -3475,6 +3601,9 @@ static NSLock *CDTKugouPendingLock(void) {
            CDTQishuiSyncEnabled() ? @"开" : @"关",
            CDTKugouSyncEnabled() ? @"开" : @"关",
            CDTSimpleLogEnabled() ? @"开" : @"关");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [self qishuiRefreshSignerConfigForce:NO overwriteToken:NO]; // 启动拉最新签名机地址+token
+    });
     [self pollStateFile];
     [self flushPendingSegments]; // 上次进程留下的待补段先补发
     [self flushQQPendingSegments];
@@ -3619,6 +3748,7 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 @property (nonatomic, strong) UISwitch *kugouSwitch;
 @property (nonatomic, strong) UITextField *signerURLField;
 @property (nonatomic, strong) UITextField *signerTokenField;
+@property (nonatomic, assign) BOOL signerAutoFillAttempted;
 @end
 
 @implementation CDTSyncPanelViewController
@@ -3860,7 +3990,7 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
     UILabel *signerTitle = [self label:@"汽水签名机"
                                   font:[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]
                                  color:UIColor.labelColor];
-    UILabel *signerDesc = [self label:@"汽水时长请求需动态签名。填签名服务地址与 token 后保存，Cookie 不会发给签名服务。"
+    UILabel *signerDesc = [self label:@"汽水时长请求需动态签名。登录汽水并打开汽水时长开关后，地址与 token 自动填入，Cookie 不会发给签名服务。"
                                  font:[UIFont systemFontOfSize:13]
                                 color:UIColor.secondaryLabelColor];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
@@ -3900,6 +4030,16 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
         [signerStack.trailingAnchor constraintEqualToAnchor:signerCard.trailingAnchor constant:-16],
         [signerStack.bottomAnchor constraintEqualToAnchor:signerCard.bottomAnchor constant:-16],
     ]];
+
+    // 已登录汽水+开关开但 token 还空：自动填入后刷新面板显示。
+    if (!self.signerAutoFillAttempted && CDTQishuiSyncEnabled()
+        && ![defaults stringForKey:@"cdt.qishuiSignerToken"].length) {
+        self.signerAutoFillAttempted = YES;
+        __weak typeof(self) weakSelf = self;
+        [[CDTObserver shared] qishuiAutoFillSignerConfigWithCompletion:^{
+            [weakSelf rebuild];
+        }];
+    }
 
     UIButton *logButton = [UIButton buttonWithType:UIButtonTypeSystem];
     logButton.backgroundColor = UIColor.secondarySystemBackgroundColor;
@@ -3978,7 +4118,14 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 - (void)qishuiSwitchChanged {
     [NSUserDefaults.standardUserDefaults setBool:self.qishuiSwitch.on forKey:@"cdt.qishuiSync"];
     CDTLog(@"[sync] 汽水时长同步%@", self.qishuiSwitch.on ? @"开" : @"关");
-    if (self.qishuiSwitch.on) [[CDTObserver shared] flushQishuiPendingSegments];
+    if (self.qishuiSwitch.on) {
+        // 开开关即自动填地址+token（已登录汽水时），填完补发待补。
+        __weak typeof(self) weakSelf = self;
+        [[CDTObserver shared] qishuiAutoFillSignerConfigWithCompletion:^{
+            [[CDTObserver shared] flushQishuiPendingSegments];
+            [weakSelf rebuild];
+        }];
+    }
     [self rebuild];
 }
 
