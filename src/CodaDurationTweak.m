@@ -1,4 +1,16 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.15：签名机地址秒拉取 + 待补短退避——
+//        a) 拉签名机配置前先向 GitHub API 取 main 最新 commit SHA
+//           （Accept: application/vnd.github.sha，no-cache，12s 超时，校验
+//           40 位十六进制），把不可变 SHA 路径的 raw / ghfast 源排到多源
+//           最前，绕开 main 分支路径的 CDN 边缘缓存，隧道地址发布后秒级
+//           生效；取 SHA 失败或非法则退回原 main 多源兜底，原有安全校验
+//           （https、Pinggy 后缀、无 user/pass/port/path、长度、token
+//           字符集与长度）全部保留；
+//        b) 汽水待补发送前失败退避由 60s 起改为阶梯：首次 10s、再失败
+//           30s、之后 60s 起翻倍封顶 30min，并在退避到期时自动调度下一轮
+//           补发（不再干等下一条播放事件），撞在签名机推送前几秒失败也能
+//           十几秒内自动重试、拉到新地址后当场重签。
 // 0.6.14：修复汽水 audio_finish / player_metrics(finish) 漏发——
 //        a) 新增 qishuiFinishReported：Coda 播完切歌前先发一次 rate=0，pause
 //           结算把整首秒数按 pause 报掉并加满 reportedSeconds，0.5s 后切歌
@@ -129,7 +141,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.14";
+static NSString *const CDTVersion = @"0.6.15";
 
 // ---------------------------------------------------------------- 日志
 
@@ -2533,7 +2545,8 @@ static NSLock *CDTQishuiPendingLock(void) {
 }
 
 // 串行补发（专用队列同步跑发送链）：每轮最多尝试到期前 3 段，
-// 发送前失败退避 60s 起翻倍封顶 30min。
+// 0.6.15：发送前失败阶梯退避——首次 10s、再失败 30s、之后 60s 起翻倍
+// 封顶 30min；退避到期自动再调一轮补发（不用等下一条播放事件）。
 - (void)flushQishuiPendingSegments {
     if (!CDTQishuiSyncEnabled()) return; // 关同步暂停补发，待补保留
     if (self.flushingQishuiPending) return;
@@ -2557,8 +2570,10 @@ static NSLock *CDTQishuiPendingLock(void) {
         if (kept.count != segments.count) [self saveQishuiPendingSegments:kept];
         [CDTQishuiPendingLock() unlock];
         NSInteger tried = 0;
+        NSInteger retryDelay = 0;
         while (tried < 3) {
             if (!CDTQishuiSyncEnabled()) break;
+            now = (long long)NSDate.date.timeIntervalSince1970;
             [CDTQishuiPendingLock() lock];
             segments = [self qishuiPendingSegments];
             NSInteger index = -1;
@@ -2586,7 +2601,9 @@ static NSLock *CDTQishuiPendingLock(void) {
             }
             if (outcome == 1) { // 发送前失败：退避留队
                 NSInteger attempts = [segment[@"attemptCount"] integerValue] + 1;
-                NSInteger delay = MIN(60 * (1 << MIN(attempts - 1, 5)), 1800);
+                // 0.6.15：阶梯退避——首次 10s、再失败 30s、之后 60s 起翻倍封顶 30min。
+                NSInteger delay = attempts <= 1 ? 10
+                    : (attempts == 2 ? 30 : MIN(60 * (1 << MIN(attempts - 3, 5)), 1800));
                 segment[@"attempted"] = @NO;
                 segment[@"attemptCount"] = @(attempts);
                 segment[@"nextAttemptAt"] = @(now + delay);
@@ -2594,6 +2611,7 @@ static NSLock *CDTQishuiPendingLock(void) {
                 if (found >= 0) segments[found] = segment;
                 [self saveQishuiPendingSegments:segments];
                 [CDTQishuiPendingLock() unlock];
+                retryDelay = delay;
                 CDTLog(@"[qishui] 发送前失败留队 kind=%@ trackID=%@ 原因=%@ 待补剩 %lu，%lds 后重试",
                        segment[@"kind"], segment[@"trackID"], reason,
                        (unsigned long)segments.count, (long)delay);
@@ -2625,7 +2643,19 @@ static NSLock *CDTQishuiPendingLock(void) {
                 self.lastQishuiResult = [NSString stringWithFormat:@"失败：%@", reason];
             }
         }
-        dispatch_async(dispatch_get_main_queue(), ^{ self.flushingQishuiPending = NO; });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.flushingQishuiPending = NO;
+            // 0.6.15：退避到期自动再补发一轮，不依赖下一条播放事件；
+            // 撞在签名机地址刚发布前后失败也能 10s/30s 内自动重试并当场重签。
+            if (retryDelay > 0) {
+                __weak typeof(self) weakSelf = self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(retryDelay * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                        [weakSelf flushQishuiPendingSegments];
+                });
+            }
+        });
     });
 }
 
@@ -2865,6 +2895,15 @@ static NSLock *CDTQishuiPendingLock(void) {
 // token 覆盖内置默认，插件自动拉取，不用重构建）。发在本仓 main。
 // 多源按序兜底：GitHub API raw（避开 raw CDN 缓存）、raw CDN、
 // ghfast.top 国内免 VPN 直连代理。
+// 0.6.15：秒拉取——先取 main 最新 commit SHA（GitHub API，Accept: sha
+// 只回 40 位 SHA），再用不可变 SHA 路径的 raw / ghfast 源排最前，
+// 绕开 main 分支路径的 CDN 边缘缓存。
+static NSString *const CDTSignerCommitSHAAPI =
+    @"https://api.github.com/repos/AuqarX/coda-duration-tweak/commits/main?t=%lld";
+static NSString *const CDTSignerURLSourceRawSHA =
+    @"https://raw.githubusercontent.com/AuqarX/coda-duration-tweak/%@/signer-url.txt";
+static NSString *const CDTSignerURLSourceGhfastSHA =
+    @"https://ghfast.top/https://raw.githubusercontent.com/AuqarX/coda-duration-tweak/%@/signer-url.txt";
 static NSString *const CDTSignerURLSourceAPI =
     @"https://api.github.com/repos/AuqarX/coda-duration-tweak/contents/signer-url.txt?ref=main&t=%lld";
 static NSString *const CDTSignerURLSourceRaw =
@@ -2910,11 +2949,42 @@ static NSString *CDTBuiltInSignerToken(void) {
     // 多源按序尝试，直到拿到 HTTP 200 且地址通过 hostOK 校验为止。
     // 防缓存参数：raw CDN 缓存约 5 分钟，隧道轮换后不带参数会拉到旧地址；
     // GitHub API 源带 Accept: raw 与 no-cache 头，更直接绕开 CDN 缓存。
-    NSArray<NSString *> *sources = @[
+    // 0.6.15：先取 main 最新 commit SHA（Accept: sha，no-cache，12s 超时，
+    // 校验去空白后为 40 位十六进制），把不可变 SHA 路径的 raw / ghfast 源
+    // 排最前；取 SHA 失败或非法则跳过，仅用原有 main 分支多源兜底。
+    NSString *commitSHA = @"";
+    NSURL *shaURL = [NSURL URLWithString:[NSString stringWithFormat:
+        CDTSignerCommitSHAAPI, (long long)now]];
+    if (shaURL) {
+        NSMutableURLRequest *shaReq = [NSMutableURLRequest requestWithURL:shaURL
+            cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:12];
+        [shaReq setValue:@"application/vnd.github.sha" forHTTPHeaderField:@"Accept"];
+        [shaReq setValue:@"no-cache" forHTTPHeaderField:@"Cache-Control"];
+        [shaReq setValue:@"CodaDurationTweak" forHTTPHeaderField:@"User-Agent"];
+        NSDictionary *shaResponse = [self qishuiHTTP:shaReq timeout:12];
+        NSData *shaData = shaResponse[@"data"];
+        if (!shaResponse[@"error"] && [shaResponse[@"status"] integerValue] == 200
+            && shaData.length && shaData.length <= 128) {
+            NSString *shaText = [[[NSString alloc] initWithData:shaData
+                encoding:NSUTF8StringEncoding] ?: @""
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            NSCharacterSet *shaBad = [NSCharacterSet characterSetWithCharactersInString:
+                @"0123456789abcdefABCDEF"].invertedSet;
+            BOOL shaOK = shaText.length == 40
+                && [shaText rangeOfCharacterFromSet:shaBad].location == NSNotFound;
+            if (shaOK) commitSHA = shaText.lowercaseString;
+        }
+    }
+    NSMutableArray<NSString *> *sources = [NSMutableArray array];
+    if (commitSHA.length) {
+        [sources addObject:[NSString stringWithFormat:CDTSignerURLSourceRawSHA, commitSHA]];
+        [sources addObject:[NSString stringWithFormat:CDTSignerURLSourceGhfastSHA, commitSHA]];
+    }
+    [sources addObjectsFromArray:@[
         [NSString stringWithFormat:CDTSignerURLSourceAPI, (long long)now],
         [NSString stringWithFormat:CDTSignerURLSourceRaw, (long long)now],
         [NSString stringWithFormat:CDTSignerURLSourceGhfast, (long long)now],
-    ];
+    ]];
     NSString *host = @"";
     NSArray<NSString *> *fields = nil;
     for (NSUInteger i = 0; i < sources.count; i++) {
@@ -2923,15 +2993,17 @@ static NSString *CDTBuiltInSignerToken(void) {
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:sourceURL
             cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20];
         [req setValue:@"no-cache" forHTTPHeaderField:@"Cache-Control"];
-        if (i == 0) {
+        [req setValue:@"CodaDurationTweak" forHTTPHeaderField:@"User-Agent"];
+        if ([sourceURL.host.lowercaseString isEqualToString:@"api.github.com"]) {
             [req setValue:@"application/vnd.github.raw+json" forHTTPHeaderField:@"Accept"];
-            [req setValue:@"CodaDurationTweak" forHTTPHeaderField:@"User-Agent"];
         }
         NSDictionary *response = [self qishuiHTTP:req];
         NSData *data = response[@"data"];
         if (response[@"error"] || [response[@"status"] integerValue] != 200
             || !data.length || data.length > 512)
             continue;
+        // 同一套安全校验对 SHA 源与 main 兜底源一视同仁（https、Pinggy
+        // 后缀、无 user/pass/port/path、长度、token 字符集与长度）。
         NSString *text = [[NSString alloc] initWithData:data
                                                encoding:NSUTF8StringEncoding] ?: @"";
         NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:
