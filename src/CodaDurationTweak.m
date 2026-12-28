@@ -1,4 +1,9 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.12：签名机配置多源兜底——按序尝试 GitHub API raw（带
+//        Accept: application/vnd.github.raw+json 与 no-cache 头，避开
+//        raw.githubusercontent.com 5 分钟 CDN 缓存）、raw CDN、
+//        ghfast.top 国内免 VPN 直连代理，直到拿到 HTTP 200 且通过
+//        hostOK 校验的地址为止；全部失败打一条日志并走内置 token 兜底。
 // 0.6.11：签名机地址及时发布——地址源仍在本仓 main 的 signer-url.txt
 //        （不借其他仓）；watchdog 30 秒巡检发现隧道轮换即发布新地址，
 //        插件拉取带防缓存参数绕 raw CDN 缓存。
@@ -97,7 +102,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.11";
+static NSString *const CDTVersion = @"0.6.12";
 
 // ---------------------------------------------------------------- 日志
 
@@ -2869,8 +2874,14 @@ static NSLock *CDTQishuiPendingLock(void) {
 
 // 签名机配置固定发布位置：第一行地址、第二行 token（轮换时发新
 // token 覆盖内置默认，插件自动拉取，不用重构建）。发在本仓 main。
-static NSString *const CDTSignerURLSource =
-    @"https://raw.githubusercontent.com/AuqarX/coda-duration-tweak/main/signer-url.txt";
+// 多源按序兜底：GitHub API raw（避开 raw CDN 缓存）、raw CDN、
+// ghfast.top 国内免 VPN 直连代理。
+static NSString *const CDTSignerURLSourceAPI =
+    @"https://api.github.com/repos/AuqarX/coda-duration-tweak/contents/signer-url.txt?ref=main&t=%lld";
+static NSString *const CDTSignerURLSourceRaw =
+    @"https://raw.githubusercontent.com/AuqarX/coda-duration-tweak/main/signer-url.txt?t=%lld";
+static NSString *const CDTSignerURLSourceGhfast =
+    @"https://ghfast.top/https://raw.githubusercontent.com/AuqarX/coda-duration-tweak/main/signer-url.txt?t=%lld";
 
 // 内置默认 token（分段拼接防随手 grep；公开仓/公开 dylib 里等于公开，
 // 只作签名机低权限门票：签名机只签两条路径+限流，无 Cookie/账号）。
@@ -2907,31 +2918,53 @@ static NSString *CDTBuiltInSignerToken(void) {
     if (!force && now - [defaults doubleForKey:@"cdt.qishuiSignerURLFetchedAt"] < 600)
         return [self qishuiFillBuiltInTokenIfNeeded];
     [defaults setDouble:now forKey:@"cdt.qishuiSignerURLFetchedAt"];
-    // 防缓存参数：raw CDN 缓存约 5 分钟，隧道轮换后不带参数会拉到旧地址。
-    NSString *source = [NSString stringWithFormat:@"%@?t=%lld",
-        CDTSignerURLSource, (long long)now];
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:
-        [NSURL URLWithString:source]];
-    NSDictionary *response = [self qishuiHTTP:req];
-    NSData *data = response[@"data"];
-    if (response[@"error"] || [response[@"status"] integerValue] != 200
-        || !data.length || data.length > 512)
-        return [self qishuiFillBuiltInTokenIfNeeded];
-    NSString *text = [[NSString alloc] initWithData:data
-                                           encoding:NSUTF8StringEncoding] ?: @"";
-    NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:
-        NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSMutableArray<NSString *> *fields = [NSMutableArray array];
-    for (NSString *line in lines) if (line.length) [fields addObject:line];
-    NSString *candidate = fields.firstObject ?: @"";
-    NSURL *url = [NSURL URLWithString:candidate];
-    NSString *host = url.host.lowercaseString ?: @"";
-    BOOL hostOK = [host hasSuffix:@".run.pinggy-free.link"]
-        || [host hasSuffix:@".pinggy.link"];
-    if (![url.scheme.lowercaseString isEqualToString:@"https"] || !hostOK
-        || url.user.length || url.password.length || url.port
-        || (url.path.length && ![url.path isEqualToString:@"/"])) {
-        CDTLog(@"[qishui] 签名机地址校验未过，忽略");
+    // 多源按序尝试，直到拿到 HTTP 200 且地址通过 hostOK 校验为止。
+    // 防缓存参数：raw CDN 缓存约 5 分钟，隧道轮换后不带参数会拉到旧地址；
+    // GitHub API 源带 Accept: raw 与 no-cache 头，更直接绕开 CDN 缓存。
+    NSArray<NSString *> *sources = @[
+        [NSString stringWithFormat:CDTSignerURLSourceAPI, (long long)now],
+        [NSString stringWithFormat:CDTSignerURLSourceRaw, (long long)now],
+        [NSString stringWithFormat:CDTSignerURLSourceGhfast, (long long)now],
+    ];
+    NSString *host = @"";
+    NSArray<NSString *> *fields = nil;
+    for (NSUInteger i = 0; i < sources.count; i++) {
+        NSURL *sourceURL = [NSURL URLWithString:sources[i]];
+        if (!sourceURL) continue;
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:sourceURL
+            cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20];
+        [req setValue:@"no-cache" forHTTPHeaderField:@"Cache-Control"];
+        if (i == 0) {
+            [req setValue:@"application/vnd.github.raw+json" forHTTPHeaderField:@"Accept"];
+            [req setValue:@"CodaDurationTweak" forHTTPHeaderField:@"User-Agent"];
+        }
+        NSDictionary *response = [self qishuiHTTP:req];
+        NSData *data = response[@"data"];
+        if (response[@"error"] || [response[@"status"] integerValue] != 200
+            || !data.length || data.length > 512)
+            continue;
+        NSString *text = [[NSString alloc] initWithData:data
+                                               encoding:NSUTF8StringEncoding] ?: @"";
+        NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSMutableArray<NSString *> *parsed = [NSMutableArray array];
+        for (NSString *line in lines) if (line.length) [parsed addObject:line];
+        NSString *candidate = parsed.firstObject ?: @"";
+        NSURL *url = [NSURL URLWithString:candidate];
+        NSString *candidateHost = url.host.lowercaseString ?: @"";
+        BOOL hostOK = [candidateHost hasSuffix:@".run.pinggy-free.link"]
+            || [candidateHost hasSuffix:@".pinggy.link"];
+        if (![url.scheme.lowercaseString isEqualToString:@"https"] || !hostOK
+            || url.user.length || url.password.length || url.port
+            || (url.path.length && ![url.path isEqualToString:@"/"])) {
+            continue;
+        }
+        host = candidateHost;
+        fields = parsed;
+        break;
+    }
+    if (!fields) {
+        CDTLog(@"[qishui] 拉取签名机配置失败");
         return [self qishuiFillBuiltInTokenIfNeeded];
     }
     BOOL changed = NO;
