@@ -1,4 +1,18 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.13：诊断与参数对齐包 + 日志分类筛选——
+//        a) 每进程首段打印一行无敏身份检查（user_id 位数/纯数字、device_id 位数，
+//           不打值）；mcs.zijieapi.com/v1/json 回包加脱敏摘要日志（异常回包、
+//           前 3 次或距上次 60 秒才打，避免刷屏）；
+//        b) 对齐 PC 4.0.0 抓包字段：applog custom user_vip_status=1，
+//           play action scene_name=track_reco / queue_type=daily_mix；
+//        c) 切回 12-27 晚 PC 4.0.0 抓包已验证能涨时长的真机指纹
+//           device_id=3515564171222387 / install_id=3515564171226483
+//           （覆盖 NSUserDefaults 旧缓存），不再走 device_register；
+//        d) 接入 /luna/me/music_wall 拉官方总时长（listen_duration
+//           total_duration / week_duration）进日志，300 秒节流；
+//        e) 日志页顶部加分类筛选（全部/汽水/网易云/QQ/酷狗/异常），复制支持
+//           当前筛选或全部日志；[ui] 设置页检测在简易日志下只在结论变化时
+//           记一行、签名/让位等高频日志去重，减少刷屏。
 // 0.6.12：签名机配置多源兜底——按序尝试 GitHub API raw（带
 //        Accept: application/vnd.github.raw+json 与 no-cache 头，避开
 //        raw.githubusercontent.com 5 分钟 CDN 缓存）、raw CDN、
@@ -102,7 +116,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.12";
+static NSString *const CDTVersion = @"0.6.13";
 
 // ---------------------------------------------------------------- 日志
 
@@ -516,6 +530,8 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (NSMutableArray<NSDictionary *> *)qishuiPendingSegments;
 - (NSDictionary *)sendQishuiSegment:(NSDictionary *)segment;
 - (void)enqueueQishuiSegment:(NSDictionary *)segment;
+- (void)qishuiLogMusicWallWithCredentials:(NSDictionary<NSString *, NSString *> *)credentials
+                                 deviceID:(NSString *)deviceID;
 - (void)settleKugouSegmentFinal:(BOOL)final completed:(BOOL)completed;
 - (void)flushKugouPendingSegments;
 - (NSMutableArray<NSDictionary *> *)kugouPendingSegments;
@@ -529,6 +545,33 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (void)pollStateFile;
 - (void)nowPlayingInfoChanged:(NSDictionary *)info;
 @end
+
+// 递归在 JSON 树里找指定 key（music_wall 的 listen_duration 位置多层嵌套）。
+static id CDTFindJSONValue(id node, NSString *key, NSInteger depth) {
+    if (!node || depth > 6) return nil;
+    if ([node isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)node;
+        if (dict[key]) return dict[key];
+        for (id value in dict.allValues) {
+            id found = CDTFindJSONValue(value, key, depth + 1);
+            if (found) return found;
+        }
+    } else if ([node isKindOfClass:[NSArray class]]) {
+        for (id value in (NSArray *)node) {
+            id found = CDTFindJSONValue(value, key, depth + 1);
+            if (found) return found;
+        }
+    }
+    return nil;
+}
+
+// 0.6.13：切回 12-27 晚用 Windows 汽水 PC 4.0.0 抓包验证能涨时长的
+// 真机指纹——固定返回 device_id=3515564171222387 /
+// install_id=3515564171226483，并把旧版注册/合成缓存在 NSUserDefaults
+// 的 cdt.qishuiDeviceID / cdt.qishuiInstallID 直接覆盖掉；
+// iid=install_id、fp=device_id。
+static NSString *const CDTQishuiFixedDeviceID = @"3515564171222387";
+static NSString *const CDTQishuiFixedInstallID = @"3515564171226483";
 
 @implementation CDTObserver
 
@@ -2561,36 +2604,18 @@ static NSLock *CDTQishuiPendingLock(void) {
 
 #pragma mark - 汽水 applog / 最近播放（同步跑在汽水串行队列）
 
-// device_id/install_id：真机 0.6.3 为 device_register 注册号，未注册
-// 的本地合成号字节后台直接丢弃时长。首次使用走 device_register
-// 注册（见 qishuiEnsureDeviceRegistered），注册号持久化本机、每用户
-// 各自注册，不写死共用。注册前先给合成占位保证字段形态，注册成功
-// 后覆盖。iid=install_id、fp=device_id（0.6.3 common query 口径）。
-- (NSString *)qishuiSyntheticIDForKey:(NSString *)key {
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSString *existing = [defaults stringForKey:key] ?: @"";
-    NSCharacterSet *nonDigit = NSCharacterSet.decimalDigitCharacterSet.invertedSet;
-    BOOL valid = existing.length == 16
-        && ![existing hasPrefix:@"0"]
-        && [existing rangeOfCharacterFromSet:nonDigit].location == NSNotFound;
-    if (!valid) {
-        NSData *random = CDTRandomData(8);
-        uint64_t value = 0;
-        memcpy(&value, random.bytes, sizeof(value));
-        existing = [NSString stringWithFormat:@"%llu",
-            (unsigned long long)(1000000000000000ULL
-                                 + value % 9000000000000000ULL)];
-        [defaults setObject:existing forKey:key];
-    }
-    return existing;
-}
-
 - (NSString *)qishuiDeviceID {
-    return [self qishuiSyntheticIDForKey:@"cdt.qishuiDeviceID"];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (![[defaults stringForKey:@"cdt.qishuiDeviceID"] isEqualToString:CDTQishuiFixedDeviceID])
+        [defaults setObject:CDTQishuiFixedDeviceID forKey:@"cdt.qishuiDeviceID"];
+    return CDTQishuiFixedDeviceID;
 }
 
 - (NSString *)qishuiInstallID {
-    return [self qishuiSyntheticIDForKey:@"cdt.qishuiInstallID"];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (![[defaults stringForKey:@"cdt.qishuiInstallID"] isEqualToString:CDTQishuiFixedInstallID])
+        [defaults setObject:CDTQishuiFixedInstallID forKey:@"cdt.qishuiInstallID"];
+    return CDTQishuiFixedInstallID;
 }
 
 // applog session_id：每进程一个 UUID（0.6.3 口径）。
@@ -2747,88 +2772,13 @@ static NSLock *CDTQishuiPendingLock(void) {
 }
 
 
-// device_register：未注册的合成 device_id 字节后台丢弃时长，首次
-// 发送前注册拿真 device_id/install_id 持久化（每用户本机注册）。
-// 已注册直接返回 YES；注册失败返回 NO，段留待补下次重试。
+// 0.6.13：固定用 PC 真机指纹（已注册），不再走 device_register；
+// 调用 qishuiDeviceID / qishuiInstallID 顺手把 NSUserDefaults 旧缓存
+// 覆盖成真机指纹。device_register 端点/参数留档：log.snssdk.com/
+// service/2/device_register/?aid=386088...（0.6.10 修过 host）。
 - (BOOL)qishuiEnsureDeviceRegistered {
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    if ([defaults boolForKey:@"cdt.qishuiDeviceRegistered"]) return YES;
-    NSDictionary *header = @{
-        @"app_id": @386088, @"app_name": @"luna_pc",
-        @"app_channel": @"master", @"channel": @"master",
-        @"pc_channel": @"official", @"app_version": @"4.0.0",
-        @"version_code": @40000000, @"os_name": @"windows",
-        @"os_version": @"10.0.22631", @"device_platform": @"windows",
-        @"device_type": @"Windows", @"resolution": @"1707x1067",
-        @"device_id": @0, @"install_id": @0,
-        @"cdid": NSUUID.UUID.UUIDString,
-        @"openudid": [self qishuiDeviceID],
-        @"clientudid": NSUUID.UUID.UUIDString,
-        @"tz_name": NSTimeZone.localTimeZone.name ?: @"Asia/Shanghai",
-        @"region": @"cn", @"ac": @"wifi",
-    };
-    NSDictionary *body = @{
-        @"header": header,
-        @"gen_time": @((long long)(NSDate.date.timeIntervalSince1970 * 1000)),
-    };
-    NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-    if (!bodyData) return NO;
-    // 正确 host 是 log.snssdk.com；log.zijieapi.com 同路径 404。
-    // 注册前 device_id/iid/fp 全 0（实测 aid=386088 返回注册号）。
-    NSString *url = @"https://log.snssdk.com/service/2/device_register/?"
-        @"aid=386088&app_name=luna_pc&device_id=0&iid=0"
-        @"&version_name=4.0.0&version_code=40000000&channel=official"
-        @"&device_platform=windows&device_type=Windows"
-        @"&os_version=Windows%2011&fp=0";
-    NSMutableURLRequest *request = [NSMutableURLRequest
-        requestWithURL:[NSURL URLWithString:url]];
-    request.HTTPMethod = @"POST";
-    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    [request setValue:@"LunaPC/4.0.0(604844871)" forHTTPHeaderField:@"User-Agent"];
-    unsigned char digest[CC_MD5_DIGEST_LENGTH];
-    CC_MD5(bodyData.bytes, (CC_LONG)bodyData.length, digest);
-    NSMutableString *stub = [NSMutableString stringWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
-    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) [stub appendFormat:@"%02X", digest[i]];
-    [request setValue:stub forHTTPHeaderField:@"X-SS-STUB"];
-    request.HTTPBody = bodyData;
-    NSDictionary *response = [self qishuiHTTP:request];
-    NSInteger status = [response[@"status"] integerValue];
-    id parsed = [response[@"data"] length]
-        ? [NSJSONSerialization JSONObjectWithData:response[@"data"]
-                                          options:0 error:nil] : nil;
-    NSString *deviceID = nil;
-    NSString *installID = nil;
-    if ([parsed isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *dict = (NSDictionary *)parsed;
-        for (NSString *key in @[@"device_id_str", @"device_id"]) {
-            id value = dict[key];
-            if ([value isKindOfClass:[NSString class]] && [value length])
-                deviceID = value;
-            else if ([value isKindOfClass:[NSNumber class]]
-                     && [value longLongValue] > 0)
-                deviceID = [value stringValue];
-            if (deviceID) break;
-        }
-        for (NSString *key in @[@"install_id_str", @"install_id"]) {
-            id value = dict[key];
-            if ([value isKindOfClass:[NSString class]] && [value length])
-                installID = value;
-            else if ([value isKindOfClass:[NSNumber class]]
-                     && [value longLongValue] > 0)
-                installID = [value stringValue];
-            if (installID) break;
-        }
-    }
-    if (!deviceID.length || !installID.length) {
-        CDTLog(@"[qishui] device_register 失败 HTTP %ld body=%@，段留待补",
-               (long)status, [self qishuiSanitizedBodySummary:response[@"data"]]);
-        return NO;
-    }
-    [defaults setObject:deviceID forKey:@"cdt.qishuiDeviceID"];
-    [defaults setObject:installID forKey:@"cdt.qishuiInstallID"];
-    [defaults setBool:YES forKey:@"cdt.qishuiDeviceRegistered"];
-    CDTLog(@"[qishui] device_register 成功 device_id=%@位 install_id=%@位",
-           @(deviceID.length), @(installID.length));
+    [self qishuiDeviceID];
+    [self qishuiInstallID];
     return YES;
 }
 
@@ -3069,10 +3019,21 @@ static NSString *CDTBuiltInSignerToken(void) {
             && [headers[name] isKindOfClass:[NSString class]])
             [request setValue:headers[name] forHTTPHeaderField:name];
     }
-    CDTLog(@"[qishui] 已取签名 helios=%lu medusa=%lu device_id=%lu位",
-           (unsigned long)[headers[@"X-Helios"] length],
-           (unsigned long)[headers[@"X-Medusa"] length],
-           (unsigned long)[self qishuiDeviceID].length);
+    // 0.6.13：签名长度每次请求都一样，同一种形态每进程只记一行，避免刷屏。
+    NSString *signatureShape = [NSString stringWithFormat:@"%lu/%lu/%lu",
+        (unsigned long)[headers[@"X-Helios"] length],
+        (unsigned long)[headers[@"X-Medusa"] length],
+        (unsigned long)[self qishuiDeviceID].length];
+    static NSMutableSet<NSString *> *seenSignatureShapes = nil;
+    static dispatch_once_t shapeOnce;
+    dispatch_once(&shapeOnce, ^{ seenSignatureShapes = [NSMutableSet set]; });
+    if (![seenSignatureShapes containsObject:signatureShape] && seenSignatureShapes.count < 8) {
+        [seenSignatureShapes addObject:signatureShape];
+        CDTLog(@"[qishui] 已取签名 helios=%lu medusa=%lu device_id=%lu位",
+               (unsigned long)[headers[@"X-Helios"] length],
+               (unsigned long)[headers[@"X-Medusa"] length],
+               (unsigned long)[self qishuiDeviceID].length);
+    }
     return YES;
 }
 
@@ -3162,9 +3123,13 @@ static NSString *CDTBuiltInSignerToken(void) {
             }
         }
     }
-    CDTLog(@"[qishui] played_media %@ trackID=%@ played_mills=%ld HTTP %ld body=%@",
-           ok ? @"已回传" : @"回传被拒", segment[@"trackID"],
-           (long)(cumulative * 1000), (long)status, summary);
+    if (ok) {
+        CDTLog(@"[qishui] played_media 已回传 trackID=%@ played_mills=%ld HTTP %ld",
+               segment[@"trackID"], (long)(cumulative * 1000), (long)status);
+    } else {
+        CDTLog(@"[qishui] played_media 回传被拒 trackID=%@ played_mills=%ld HTTP %ld body=%@",
+               segment[@"trackID"], (long)(cumulative * 1000), (long)status, summary);
+    }
     return ok;
 }
 
@@ -3177,7 +3142,7 @@ static NSString *CDTBuiltInSignerToken(void) {
     NSDictionary *body = @{@"actions": @[@{
         @"action_type": @"play", @"item_type": @"track",
         @"item_id": segment[@"trackID"] ?: @"",
-        @"scene_name": @"feed", @"queue_type": @"feed",
+        @"scene_name": @"track_reco", @"queue_type": @"daily_mix",
         @"sub_queue_type": @"",
         @"is_collected": @NO, @"need_report_feed": @NO,
         @"feed_request_id": @"", @"is_listen_video": @NO,
@@ -3213,10 +3178,68 @@ static NSString *CDTBuiltInSignerToken(void) {
             }
         }
     }
-    CDTLog(@"[qishui] play action trackID=%@ HTTP %ld body=%@",
-           segment[@"trackID"], (long)status,
-           [self qishuiSanitizedBodySummary:response[@"data"]]);
+    if (ok) {
+        CDTLog(@"[qishui] play action trackID=%@ HTTP %ld 已接受",
+               segment[@"trackID"], (long)status);
+    } else {
+        CDTLog(@"[qishui] play action trackID=%@ HTTP %ld 被拒 body=%@",
+               segment[@"trackID"], (long)status,
+               [self qishuiSanitizedBodySummary:response[@"data"]]);
+    }
     return ok;
+}
+
+// 0.6.13 诊断：/luna/me/music_wall 拉汽水官方总时长（listen_duration:
+// total_duration 总时长 / week_duration 周时长），直接打进日志方便看
+// 官方数字涨没涨。300 秒节流（开机后首次汽水同步或后台定时刷一次）。
+// 签名机只签 song-tab/action：取签失败也照发（带 Cookie）并在日志
+// 标明 signed=0，不阻断诊断。
+- (void)qishuiLogMusicWallWithCredentials:(NSDictionary<NSString *, NSString *> *)credentials
+                                 deviceID:(NSString *)deviceID {
+    if (!CDTQishuiSyncEnabled()) return;
+    static NSTimeInterval lastMusicWallAt = 0;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - lastMusicWallAt < 300) return;
+    lastMusicWallAt = now;
+    NSDictionary *body = @{
+        @"ab_param": @"", @"recent_rankings_version": @"", @"schema_extra": @"",
+    };
+    NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    if (!bodyData) return;
+    NSString *url = [NSString stringWithFormat:
+        @"https://api.qishui.com/luna/me/music_wall?%@",
+        [self qishuiCommonQueryWithDeviceID:deviceID]];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:url]];
+    request.HTTPMethod = @"POST";
+    [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"LunaPC/4.0.0(604844871)" forHTTPHeaderField:@"User-Agent"];
+    [self qishuiApplyStubToRequest:request bodyData:bodyData];
+    BOOL signedOK = [self qishuiApplySignatureToRequest:request bodyData:bodyData];
+    NSString *cookieHeader = [self qishuiCookieHeaderWithCredentials:credentials];
+    if (cookieHeader.length) [request setValue:cookieHeader forHTTPHeaderField:@"Cookie"];
+    request.HTTPBody = bodyData;
+    NSDictionary *response = [self qishuiHTTP:request];
+    NSInteger status = [response[@"status"] integerValue];
+    NSData *data = response[@"data"];
+    id parsed = data.length
+        ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    id listen = CDTFindJSONValue(parsed, @"listen_duration", 0);
+    id total = listen ? CDTFindJSONValue(listen, @"total_duration", 0) : nil;
+    id week = listen ? CDTFindJSONValue(listen, @"week_duration", 0) : nil;
+    if (!total && listen && ![listen isKindOfClass:[NSDictionary class]]
+        && ![listen isKindOfClass:[NSArray class]]) {
+        total = listen;
+    }
+    if (total || week) {
+        CDTLog(@"[qishui] music_wall HTTP %ld signed=%d total_duration=%@ week_duration=%@ body=%@",
+               (long)status, signedOK ? 1 : 0, total ?: @"?", week ?: @"?",
+               [self qishuiSanitizedBodySummary:data]);
+    } else {
+        CDTLog(@"[qishui] music_wall HTTP %ld signed=%d body=%@",
+               (long)status, signedOK ? 1 : 0,
+               [self qishuiSanitizedBodySummary:data]);
+    }
 }
 
 // 发送一段：outcome 0=已发送 1=发送前失败留队 2=终局丢弃。
@@ -3234,6 +3257,18 @@ static NSString *CDTBuiltInSignerToken(void) {
         return @{@"outcome": @1, @"reason": @"汽水 device_register 未成功"};
     }
     NSString *deviceID = [self qishuiDeviceID];
+    // 0.6.13 诊断：每进程首段打印一行无敏身份检查（只打位数，不打具体值）。
+    static dispatch_once_t qishuiIdentityLogOnce;
+    dispatch_once(&qishuiIdentityLogOnce, ^{
+        NSCharacterSet *nonDigit = NSCharacterSet.decimalDigitCharacterSet.invertedSet;
+        BOOL numeric = userID.length > 0
+            && [userID rangeOfCharacterFromSet:nonDigit].location == NSNotFound;
+        CDTLog(@"[qishui] 身份检查 user_id=%lu位(纯数字=%d) device_id=%lu位",
+               (unsigned long)userID.length, numeric ? 1 : 0,
+               (unsigned long)deviceID.length);
+    });
+    // 0.6.13 诊断：顺带拉官方总时长进日志（内部 300 秒节流）。
+    [self qishuiLogMusicWallWithCredentials:credentials deviceID:deviceID];
     // 0.4.7：官方 Slardar batch envelope（libresoda applog_body）：
     // {ev_type:batch,list:[events]}。旧 {caller,user,header,events}
     // 带身份形态非官方 MCS 形态（libresoda legacy_applog_body 仅留调试），
@@ -3250,7 +3285,7 @@ static NSString *CDTBuiltInSignerToken(void) {
         @"readable_os_version": @"10",
         @"is_playing": @(isPlaying), @"is_background": @0,
         @"background_type": @"foreground",
-        @"user_login_status": @1, @"user_vip_status": @"",
+        @"user_login_status": @1, @"user_vip_status": @1,
         @"network_type": @"", @"os_arch": @"x64",
         @"pc_channel_vip_buy_qualification": @1,
         @"auto_startup": @0,
@@ -3291,6 +3326,18 @@ static NSString *CDTBuiltInSignerToken(void) {
     // 0.6.3 真机 applog 不带 Cookie，身份靠 user/device_id 归属。
     request.HTTPBody = bodyData;
     NSDictionary *response = [self qishuiHTTP:request];
+    // 0.6.13 诊断：mcs 回包脱敏摘要（异常回包、前 3 次或距上次 60 秒才打，避免刷屏）。
+    NSInteger status = [response[@"status"] integerValue];
+    static NSInteger mcsLogCount = 0;
+    static NSTimeInterval mcsLastLoggedAt = 0;
+    NSTimeInterval mcsNow = NSDate.date.timeIntervalSince1970;
+    BOOL mcsAbnormal = response[@"error"] != nil || status < 200 || status >= 300;
+    if (mcsAbnormal || mcsLogCount < 3 || mcsNow - mcsLastLoggedAt >= 60) {
+        mcsLogCount++;
+        mcsLastLoggedAt = mcsNow;
+        CDTLog(@"[qishui] mcs HTTP %ld body=%@", (long)status,
+               [self qishuiSanitizedBodySummary:response[@"data"]]);
+    }
     if (response[@"error"]) {
         NSInteger code = [response[@"error"] integerValue];
         BOOL connectFailure = code == NSURLErrorSecureConnectionFailed
@@ -3301,7 +3348,6 @@ static NSString *CDTBuiltInSignerToken(void) {
         return @{@"outcome": connectFailure ? @1 : @2,
                  @"reason": [NSString stringWithFormat:@"applog 网络错误 %ld", (long)code]};
     }
-    NSInteger status = [response[@"status"] integerValue];
     if (status < 200 || status >= 300) {
         return @{@"outcome": @2,
                  @"reason": [NSString stringWithFormat:@"applog HTTP %ld", (long)status]};
@@ -3898,41 +3944,116 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
 
 // ---------------------------------------------------------------- 设置页入口
 
+// 0.6.13：日志分类筛选（全部 / 汽水 / 网易云 / QQ / 酷狗 / 异常）。
+typedef NS_ENUM(NSInteger, CDTLogFilter) {
+    CDTLogFilterAll = 0,
+    CDTLogFilterQishui,
+    CDTLogFilterNetease,
+    CDTLogFilterQQ,
+    CDTLogFilterKugou,
+    CDTLogFilterError,
+};
+
+// 简易模式保留的日志（boot/同步开关/各平台上报结果/待补/ui 入口检测）。
+static BOOL CDTLogLineIsSimpleKept(NSString *line) {
+    return [line containsString:@"[boot]"] || [line containsString:@"[sync]"]
+        || [line containsString:@"[ncbl]"] || [line containsString:@"[qq]"]
+        || [line containsString:@"[qishui]"] || [line containsString:@"[kugou]"]
+        || [line containsString:@"[ui]"] || [line containsString:@"待补"];
+}
+
+// 异常行：失败/被拒/错误/留队/留待补，或 HTTP 0/4xx/5xx。
+static BOOL CDTLogLineIsError(NSString *line) {
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keywords = @[@"失败", @"被拒", @"错误", @"异常", @"留队", @"留待补",
+                     @"未成功", @"不可用", @"丢弃", @"未取到", @"未自动填入"];
+    });
+    for (NSString *keyword in keywords) {
+        if ([line containsString:keyword]) return YES;
+    }
+    for (NSString *code in @[@"HTTP 0", @"HTTP 4", @"HTTP 5"]) {
+        if ([line containsString:code]) return YES;
+    }
+    return NO;
+}
+
+static BOOL CDTLogLineMatchesFilter(NSString *line, CDTLogFilter filter) {
+    switch (filter) {
+        case CDTLogFilterAll: return YES;
+        case CDTLogFilterQishui: return [line containsString:@"[qishui]"];
+        case CDTLogFilterNetease:
+            return [line containsString:@"[ncbl]"] || [line containsString:@"[netease]"];
+        case CDTLogFilterQQ: return [line containsString:@"[qq]"];
+        case CDTLogFilterKugou: return [line containsString:@"[kugou]"];
+        case CDTLogFilterError: return CDTLogLineIsError(line);
+    }
+    return YES;
+}
+
+static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
+    switch (filter) {
+        case CDTLogFilterAll: return @"全部";
+        case CDTLogFilterQishui: return @"汽水";
+        case CDTLogFilterNetease: return @"网易云";
+        case CDTLogFilterQQ: return @"QQ";
+        case CDTLogFilterKugou: return @"酷狗";
+        case CDTLogFilterError: return @"异常";
+    }
+    return @"全部";
+}
+
 @interface CDTLogViewController : UIViewController
 @property (nonatomic, strong) UITextView *textView;
 @property (nonatomic, strong) UISwitch *simpleSwitch;
+@property (nonatomic, strong) UISegmentedControl *filterControl;
+@property (nonatomic, assign) CDTLogFilter logFilter;
 @end
 
 @implementation CDTLogViewController
 
-// 简易模式只显 boot/同步开关/上报结果/待补/ui 入口检测，隐藏 np/state/cred 细节。
-- (NSString *)displayedLog {
+// 当前筛选 + 简易模式过滤后的日志行。
+- (NSArray<NSString *> *)filteredLines {
     NSString *log = [NSString stringWithContentsOfFile:CDTLogPath()
-                                              encoding:NSUTF8StringEncoding error:nil] ?: @"（暂无日志）";
-    if (!CDTSimpleLogEnabled()) return log;
+                                              encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    BOOL simple = CDTSimpleLogEnabled();
     NSMutableArray<NSString *> *kept = [NSMutableArray array];
     for (NSString *line in [log componentsSeparatedByString:@"\n"]) {
-        if ([line containsString:@"[boot]"] || [line containsString:@"[sync]"]
-            || [line containsString:@"[ncbl]"] || [line containsString:@"[qq]"]
-            || [line containsString:@"[qishui]"] || [line containsString:@"[kugou]"] || [line containsString:@"[ui]"]
-            || [line containsString:@"待补"]) {
-            [kept addObject:line];
-        }
+        if (!line.length) continue;
+        if (simple && !CDTLogLineIsSimpleKept(line)) continue;
+        if (!CDTLogLineMatchesFilter(line, self.logFilter)) continue;
+        [kept addObject:line];
     }
-    return kept.count ? [kept componentsJoinedByString:@"\n"] : @"（简易日志暂无上报记录）";
+    return kept;
+}
+
+- (NSString *)logHeaderForCount:(NSUInteger)count {
+    return [NSString stringWithFormat:@"—— 日志（%@%@，%lu 行）——",
+        CDTSimpleLogEnabled() ? @"简易 · " : @"详细 · ",
+        CDTLogFilterTitle(self.logFilter), (unsigned long)count];
+}
+
+- (NSString *)displayedLog {
+    NSArray<NSString *> *lines = [self filteredLines];
+    NSString *header = [self logHeaderForCount:lines.count];
+    if (!lines.count) {
+        return [NSString stringWithFormat:@"%@\n（暂无匹配日志）", header];
+    }
+    return [NSString stringWithFormat:@"%@\n%@", header,
+            [lines componentsJoinedByString:@"\n"]];
 }
 
 - (void)refreshText {
-    self.textView.text = [NSString stringWithFormat:@"%@\n\n—— 日志%@ ——\n%@",
-        [CDTObserver shared].statusSummary,
-        CDTSimpleLogEnabled() ? @"（简易）" : @"（详细）",
-        [self displayedLog]];
+    self.textView.text = [NSString stringWithFormat:@"%@\n\n%@",
+        [CDTObserver shared].statusSummary, [self displayedLog]];
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"日志";
     self.view.backgroundColor = UIColor.systemBackgroundColor;
+    self.logFilter = CDTLogFilterAll;
     UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(16, 100, 220, 31)];
     label.text = @"简易日志";
     label.font = [UIFont systemFontOfSize:15];
@@ -3944,9 +4065,20 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
     [self.simpleSwitch addTarget:self action:@selector(simpleSwitchChanged)
                 forControlEvents:UIControlEventValueChanged];
     [self.view addSubview:self.simpleSwitch];
+    // 分类筛选：全部 / 汽水 / 网易云 / QQ / 酷狗 / 异常
+    self.filterControl = [[UISegmentedControl alloc] initWithItems:
+        @[@"全部", @"汽水", @"网易云", @"QQ", @"酷狗", @"异常"]];
+    self.filterControl.frame = CGRectMake(12, 139, self.view.bounds.size.width - 24, 32);
+    self.filterControl.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    self.filterControl.selectedSegmentIndex = 0;
+    [self.filterControl setTitleTextAttributes:@{NSFontAttributeName: [UIFont systemFontOfSize:12]}
+                                      forState:UIControlStateNormal];
+    [self.filterControl addTarget:self action:@selector(filterChanged)
+                forControlEvents:UIControlEventValueChanged];
+    [self.view addSubview:self.filterControl];
     self.textView = [[UITextView alloc] initWithFrame:
-        CGRectMake(0, 144, self.view.bounds.size.width,
-                   self.view.bounds.size.height - 144)];
+        CGRectMake(0, 179, self.view.bounds.size.width,
+                   self.view.bounds.size.height - 179)];
     self.textView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.textView.editable = NO;
     self.textView.backgroundColor = UIColor.systemBackgroundColor;
@@ -3970,10 +4102,41 @@ static void CDTSwizzle(Class cls, SEL original, SEL replacement) {
     [self refreshText];
 }
 
-- (void)copyLog {
+- (void)filterChanged {
+    self.logFilter = (CDTLogFilter)self.filterControl.selectedSegmentIndex;
+    [self refreshText];
+}
+
+- (void)copyTextWithHeader:(NSString *)logText {
     UIPasteboard.generalPasteboard.string =
-        [NSString stringWithFormat:@"%@\n\n%@", [CDTObserver shared].statusSummary,
-         [self displayedLog]];
+        [NSString stringWithFormat:@"%@\n\n%@", [CDTObserver shared].statusSummary, logText];
+}
+
+// 复制：可选当前筛选或全部日志（全部 = 原始日志文件，不受简易/筛选影响）。
+- (void)copyLog {
+    NSArray<NSString *> *filtered = [self filteredLines];
+    NSString *filteredText = [self displayedLog];
+    NSString *allLog = [NSString stringWithContentsOfFile:CDTLogPath()
+                                                encoding:NSUTF8StringEncoding error:nil]
+        ?: @"（暂无日志）";
+    NSString *currentTitle = [NSString stringWithFormat:@"复制当前筛选（%@，%lu 行）",
+        CDTLogFilterTitle(self.logFilter), (unsigned long)filtered.count];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:nil
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:currentTitle
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [self copyTextWithHeader:filteredText];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"复制全部日志"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [self copyTextWithHeader:allLog];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItem;
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 @end
 
@@ -4464,6 +4627,7 @@ static __weak UIViewController *CDTCapsuleHostVC = nil;
 static BOOL CDTSettingsDetected = NO;
 static BOOL CDTCapsuleHiddenForSubpage = NO;
 static NSString *CDTLastDetectSignature = nil;
+static NSString *CDTLastDetectSummary = nil;
 
 static UIView *CDTMakeCapsuleView(void) {
     // 系统胶囊：iOS 26 UIGlassEffect（运行时取类，低版本 SDK 头文件没有），
@@ -4684,13 +4848,20 @@ static void CDTSettingsWatcherTick(void) {
         !CGRectIsNull(scan.titleFrame) || scan.strongHits.count > 0;
     BOOL detected = isPresented && strongAnchor;
 
+    // 0.6.13：降噪——简易日志（非调试）下只在检测结论/候选页变化时记一行，
+    // 详细日志（调试）下才记完整锚点明细；滑动动画里 frame 抖动不刷屏。
     NSString *signature = [NSString stringWithFormat:@"%@|%d|%ld|%@|%@|%@",
         NSStringFromClass([candidate class]), sheetLike, (long)score,
         NSStringFromCGRect(scan.doneFrame),
         [[scan.hits allObjects] sortedArrayUsingSelector:@selector(compare:)],
         [[scan.strongHits allObjects] sortedArrayUsingSelector:@selector(compare:)]];
-    if (![signature isEqualToString:CDTLastDetectSignature]) {
-        CDTLastDetectSignature = signature;
+    NSString *summarySignature = [NSString stringWithFormat:@"%@|%d|%d",
+        NSStringFromClass([candidate class]), isPresented, detected];
+    BOOL detailChanged = ![signature isEqualToString:CDTLastDetectSignature ?: @""];
+    BOOL summaryChanged = ![summarySignature isEqualToString:CDTLastDetectSummary ?: @""];
+    CDTLastDetectSignature = signature;
+    CDTLastDetectSummary = summarySignature;
+    if (summaryChanged || (detailChanged && !CDTSimpleLogEnabled())) {
         CDTLog(@"[ui] 设置页检测 candidate=%@ presented=%d sheet=%d score=%ld views=%ld a11y=%ld "
                @"完成=%@ 设置标题=%@ 命中=%@ 强命中=%@ -> %@",
                NSStringFromClass([candidate class]), isPresented, sheetLike, (long)score,
@@ -4774,6 +4945,7 @@ static void CDTSettingsWatcherTick(void) {
     CGFloat y = hostView.safeAreaInsets.top + 12;
     // 让位：与已有左上元素重叠则排其右侧，右侧放不下（会撞「完成」）排其下方。
     CGRect proposed = CGRectMake(x, y, width, height);
+    NSString *shiftNote = nil;
     for (NSValue *value in CDTTopLeftOccupants(hostView)) {
         CGRect occupant = value.CGRectValue;
         if (!CGRectIntersectsRect(proposed, occupant)) continue;
@@ -4785,13 +4957,21 @@ static void CDTSettingsWatcherTick(void) {
         }
         if (rightX <= limitX) {
             proposed.origin.x = rightX;
-            CDTLog(@"[ui] 胶囊让位：左上已有元素 %@，排其右侧 x=%.0f",
-                   NSStringFromCGRect(occupant), rightX);
+            shiftNote = [NSString stringWithFormat:@"左上已有元素 %@，排其右侧 x=%.0f",
+                         NSStringFromCGRect(occupant), rightX];
         } else {
             proposed.origin.x = x;
             proposed.origin.y = CGRectGetMaxY(occupant) + 8;
-            CDTLog(@"[ui] 胶囊让位：左上已有元素 %@，右侧放不下排其下方 y=%.0f",
-                   NSStringFromCGRect(occupant), proposed.origin.y);
+            shiftNote = [NSString stringWithFormat:@"左上已有元素 %@，右侧放不下排其下方 y=%.0f",
+                         NSStringFromCGRect(occupant), proposed.origin.y];
+        }
+    }
+    // 0.6.13：让位说明只在结果变化时记一行（旧版每 0.6s tick 重复刷）。
+    if (shiftNote.length) {
+        static NSString *lastShiftNote = nil;
+        if (![shiftNote isEqualToString:lastShiftNote ?: @""]) {
+            lastShiftNote = shiftNote;
+            CDTLog(@"[ui] 胶囊让位：%@", shiftNote);
         }
     }
     if (!CGRectEqualToRect(CDTCapsuleView.frame, proposed)) {
