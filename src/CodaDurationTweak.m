@@ -1,4 +1,16 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.16：四平台云端听歌数据接入——面板不再写死占位符，打开面板时异步
+//        （各平台 60 秒节流）拉真实官方云端统计并回主线程更新 UILabel：
+//        a) 网易云：eapi /v1/user/detail/{uid} 的 listenSongs（累计听歌数），
+//           uid 取凭证 userid，缺失时 eapi /nuser/account/get 兜底；
+//        b) QQ 音乐：musicu ListenReportSvr/GetBar（type=2 本周、type=4
+//           + 当年 date 本年度累计，失败回退 GetOverview）的
+//           listenTime.listenTimeSec，分别填 metric2 与本周云端行；
+//        c) 汽水音乐：POST /luna/me/listen_stats 的 my_listen_duration
+//           （week_duration 本周 / total_duration 累计，秒）；
+//        d) 酷狗音乐：get_grade_info 查询模式返回的 data.d_sec（累计秒）。
+//        未登录显示「未登录」，请求失败或字段缺失显示「—（获取失败）」并打
+//        [平台] cloud_stat HTTP ... 日志；结果缓存到 NSUserDefaults，绝不编造。
 // 0.6.15：签名机地址秒拉取 + 待补短退避——
 //        a) 拉签名机配置前先向 GitHub API 取 main 最新 commit SHA
 //           （Accept: application/vnd.github.sha，no-cache，12s 超时，校验
@@ -141,7 +153,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.15";
+static NSString *const CDTVersion = @"0.6.16";
 
 // ---------------------------------------------------------------- 日志
 
@@ -539,6 +551,9 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (void)recordStatsPlatform:(NSString *)platform seconds:(NSInteger)seconds trackKey:(NSString *)trackKey;
 - (NSDictionary *)statsForPlatform:(NSString *)platform;
 - (void)qishuiAutoFillSignerConfigWithCompletion:(void (^)(void))completion;
+// 0.6.16：云端官方听歌数据（异步、主线程回调、60 秒节流）。
+- (NSString *)cloudStatTextForKey:(NSString *)key fallback:(NSString *)fallback;
+- (void)refreshCloudStatsForce:(BOOL)force completion:(void (^)(void))completion;
 @end
 
 @interface CDTObserver ()
@@ -570,6 +585,22 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (NSString *)dailyDateKey;
 - (void)pollStateFile;
 - (void)nowPlayingInfoChanged:(NSDictionary *)info;
+// 0.6.16：云端官方听歌数据拉取。
+- (void)fetchCloudStatForPlatform:(NSString *)platform;
+- (void)fetchNeteaseCloudStat;
+- (void)fetchQQCloudStat;
+- (void)fetchQishuiCloudStat;
+- (void)fetchKugouCloudStat;
+- (void)storeCloudStatText:(NSString *)text forKey:(NSString *)key;
+- (NSDictionary *)neteaseEapiPost:(NSString *)apiPath
+                          payload:(NSDictionary *)payload
+                       cookiePairs:(NSArray<NSArray<NSString *> *> *)pairs
+                        statusOut:(NSInteger *)statusOut;
+- (NSDictionary *)qqCloudBarType:(NSInteger)type
+                            date:(NSString *)date
+                     credentials:(NSDictionary *)cred
+                       statusOut:(NSInteger *)statusOut
+                         codeOut:(NSInteger *)codeOut;
 @end
 
 // 递归在 JSON 树里找指定 key（music_wall 的 listen_duration 位置多层嵌套）。
@@ -598,6 +629,30 @@ static id CDTFindJSONValue(id node, NSString *key, NSInteger depth) {
 // iid=install_id、fp=device_id。
 static NSString *const CDTQishuiFixedDeviceID = @"3515564171222387";
 static NSString *const CDTQishuiFixedInstallID = @"3515564171226483";
+
+// 0.6.16：云端时长展示文本（秒 -> X 小时 Y 分钟 / Y 分钟 / Z 秒）。
+static NSString *CDTCloudDurationText(long long seconds) {
+    if (seconds <= 0) return @"0 分钟";
+    long long hours = seconds / 3600;
+    long long minutes = (seconds % 3600) / 60;
+    if (hours > 0) return [NSString stringWithFormat:@"%lld 小时 %lld 分钟", hours, minutes];
+    if (minutes > 0) return [NSString stringWithFormat:@"%lld 分钟", minutes];
+    return [NSString stringWithFormat:@"%lld 秒", seconds];
+}
+
+// JSON 数值容错：NSNumber 原样，纯数字字符串转 NSNumber，其余 nil。
+static NSNumber *CDTNumberFromJSONValue(id value) {
+    if ([value isKindOfClass:[NSNumber class]]) return (NSNumber *)value;
+    if ([value isKindOfClass:[NSString class]]) {
+        NSString *text = [(NSString *)value stringByTrimmingCharactersInSet:
+                          NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!text.length) return nil;
+        NSScanner *scanner = [NSScanner scannerWithString:text];
+        long long number = 0;
+        if ([scanner scanLongLong:&number] && scanner.isAtEnd) return @(number);
+    }
+    return nil;
+}
 
 @implementation CDTObserver
 
@@ -1923,23 +1978,32 @@ static NSString *const CDTQishuiFixedInstallID = @"3515564171226483";
     if (cred) [request setValue:cred[@"cookie"] forHTTPHeaderField:@"Cookie"];
     request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
     NSDictionary *response = [self qqHTTP:request];
+    NSNumber *httpStatus = response[@"status"] ?: @0;
     if (response[@"error"] || ![response[@"data"] length]) {
-        return @{@"code": @-1, @"reason": response[@"error"] ?: @"无响应"};
+        return @{@"code": @-1, @"reason": response[@"error"] ?: @"无响应", @"status": httpStatus};
     }
     id root = [NSJSONSerialization JSONObjectWithData:response[@"data"] options:0 error:nil];
-    if (![root isKindOfClass:[NSDictionary class]]) return @{@"code": @-2, @"reason": @"响应非 JSON"};
+    if (![root isKindOfClass:[NSDictionary class]]) {
+        return @{@"code": @-2, @"reason": @"响应非 JSON", @"status": httpStatus};
+    }
     NSDictionary *rootDict = (NSDictionary *)root;
     NSInteger topCode = [rootDict[@"code"] integerValue];
-    if (topCode != 0) return @{@"code": @(topCode), @"reason": @"musicu 顶层 code"};
+    if (topCode != 0) {
+        return @{@"code": @(topCode), @"reason": @"musicu 顶层 code", @"status": httpStatus};
+    }
     NSDictionary *req = [rootDict[@"req_0"] isKindOfClass:[NSDictionary class]] ? rootDict[@"req_0"] : nil;
-    if (!req) return @{@"code": @-3, @"reason": @"缺 req_0"};
+    if (!req) return @{@"code": @-3, @"reason": @"缺 req_0", @"status": httpStatus};
     NSInteger code = [req[@"code"] integerValue];
-    if (code != 0) return @{@"code": @(code), @"reason": @"req_0 code"};
+    if (code != 0) {
+        return @{@"code": @(code), @"reason": @"req_0 code", @"status": httpStatus};
+    }
     NSInteger subcode = [req[@"subcode"] integerValue];
-    if (subcode != 0) return @{@"code": @(subcode), @"reason": @"req_0 subcode"};
+    if (subcode != 0) {
+        return @{@"code": @(subcode), @"reason": @"req_0 subcode", @"status": httpStatus};
+    }
     NSDictionary *data = [req[@"data"] isKindOfClass:[NSDictionary class]] ? req[@"data"] : nil;
-    if (!data) return @{@"code": @-4, @"reason": @"缺 data"};
-    return @{@"data": data};
+    if (!data) return @{@"code": @-4, @"reason": @"缺 data", @"status": httpStatus};
+    return @{@"data": data, @"code": @0, @"status": httpStatus};
 }
 
 - (BOOL)qqIsExpiredCode:(NSInteger)code {
@@ -3960,7 +4024,8 @@ static NSLock *CDTKugouPendingLock(void) {
 - (NSDictionary *)kugouGradeRequest:(NSDictionary<NSString *, NSString *> *)credentials
                              report:(BOOL)report
                                dSec:(long long)dSec
-                            diffSec:(long long)diffSec {
+                            diffSec:(long long)diffSec
+                         httpStatus:(NSInteger *)httpStatusOut {
     NSString *token = credentials[@"token"] ?: @"";
     long long userid = [credentials[@"userid"] longLongValue];
     NSString *mid = credentials[@"mid"].length ? credentials[@"mid"]
@@ -4019,6 +4084,7 @@ static NSLock *CDTKugouPendingLock(void) {
         }];
     [task resume];
     dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+    if (httpStatusOut) *httpStatusOut = statusCode;
     if (statusCode != 200 || !responseData.length) {
         CDTLog(@"[kugou] grade %@ HTTP %ld", report ? @"上报" : @"查询", (long)statusCode);
         return nil;
@@ -4038,7 +4104,7 @@ static NSLock *CDTKugouPendingLock(void) {
         return @{@"outcome": @1, @"reason": @"无酷狗凭证"};
     }
     long long diffSec = [segment[@"seconds"] longLongValue];
-    NSDictionary *query = [self kugouGradeRequest:credentials report:NO dSec:0 diffSec:0];
+    NSDictionary *query = [self kugouGradeRequest:credentials report:NO dSec:0 diffSec:0 httpStatus:NULL];
     NSDictionary *queryData = [query[@"data"] isKindOfClass:[NSDictionary class]] ? query[@"data"] : nil;
     if (!queryData || ![queryData[@"d_sec"] isKindOfClass:[NSNumber class]]) {
         CDTLog(@"[kugou] grade 查询无基线 status=%@ error_code=%@",
@@ -4047,7 +4113,7 @@ static NSLock *CDTKugouPendingLock(void) {
     }
     long long baseline = [queryData[@"d_sec"] longLongValue];
     NSDictionary *report = [self kugouGradeRequest:credentials report:YES
-                                              dSec:baseline + diffSec diffSec:diffSec];
+                                              dSec:baseline + diffSec diffSec:diffSec httpStatus:NULL];
     if (!report) return @{@"outcome": @1, @"reason": @"grade 上报未送达"};
     NSInteger status = [report[@"status"] integerValue];
     NSInteger errorCode = [report[@"error_code"] integerValue];
@@ -4058,6 +4124,402 @@ static NSLock *CDTKugouPendingLock(void) {
     return @{@"outcome": @2,
              @"reason": [NSString stringWithFormat:@"grade 拒绝 status=%ld error_code=%ld",
                          (long)status, (long)errorCode]};
+}
+
+#pragma mark - 云端官方听歌数据（0.6.16）
+// 面板四张卡片的云端行（QQ 另含 metric2）不再写死占位符：打开面板时异步拉取
+// 各平台官方统计，结果缓存到 NSUserDefaults 并按平台 60 秒节流；UI 更新统一回主线程。
+
+- (NSString *)cloudStatTextForKey:(NSString *)key fallback:(NSString *)fallback {
+    NSString *text = [NSUserDefaults.standardUserDefaults stringForKey:
+        [NSString stringWithFormat:@"cdt.cloud.%@.text", key]];
+    return text.length ? text : fallback;
+}
+
+- (void)storeCloudStatText:(NSString *)text forKey:(NSString *)key {
+    [NSUserDefaults.standardUserDefaults setObject:text ?: @""
+        forKey:[NSString stringWithFormat:@"cdt.cloud.%@.text", key]];
+}
+
+// QQ 两块文本（metric2 与本周行）共用一个刷新时间戳。
+- (void)refreshCloudStatsForce:(BOOL)force completion:(void (^)(void))completion {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    NSMutableArray<NSString *> *due = [NSMutableArray array];
+    for (NSString *platform in @[@"netease", @"qq", @"qishui", @"kugou"]) {
+        double last = [defaults doubleForKey:[NSString stringWithFormat:
+            @"cdt.cloud.%@.at", platform]];
+        if (force || last <= 0 || now - last >= 60) [due addObject:platform];
+    }
+    if (!due.count) {
+        if (completion) dispatch_async(dispatch_get_main_queue(), completion);
+        return;
+    }
+    dispatch_group_t group = dispatch_group_create();
+    for (NSString *platform in due) {
+        dispatch_group_enter(group);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool {
+                [self fetchCloudStatForPlatform:platform];
+            }
+            dispatch_group_leave(group);
+        });
+    }
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        if (completion) completion();
+    });
+}
+
+- (void)fetchCloudStatForPlatform:(NSString *)platform {
+    [NSUserDefaults.standardUserDefaults setDouble:NSDate.date.timeIntervalSince1970
+        forKey:[NSString stringWithFormat:@"cdt.cloud.%@.at", platform]];
+    @try {
+        if ([platform isEqualToString:@"netease"]) [self fetchNeteaseCloudStat];
+        else if ([platform isEqualToString:@"qq"]) [self fetchQQCloudStat];
+        else if ([platform isEqualToString:@"qishui"]) [self fetchQishuiCloudStat];
+        else if ([platform isEqualToString:@"kugou"]) [self fetchKugouCloudStat];
+    } @catch (NSException *exception) {
+        CDTLog(@"[cloud] %@ 拉取异常 %@", platform, exception.reason ?: @"");
+        if ([platform isEqualToString:@"netease"]) {
+            [self storeCloudStatText:@"网易云云端累计听歌：—（获取失败）" forKey:@"netease"];
+        } else if ([platform isEqualToString:@"qq"]) {
+            [self storeCloudStatText:@"—（获取失败）" forKey:@"qq.metric2"];
+            [self storeCloudStatText:@"QQ 音乐本周云端听歌：—（获取失败）" forKey:@"qq.cloud"];
+        } else if ([platform isEqualToString:@"qishui"]) {
+            [self storeCloudStatText:@"汽水音乐本周云端听歌：—（获取失败）" forKey:@"qishui"];
+        } else if ([platform isEqualToString:@"kugou"]) {
+            [self storeCloudStatText:@"酷狗云端累计听歌：—（获取失败）" forKey:@"kugou"];
+        }
+    }
+}
+
+// 网易云 eapi 通用 POST：apiPath 以 /api 开头（如 /api/v1/user/detail/{uid}），
+// 请求体 params = AES-128-ECB(apiPath-36cd479b6b5-text-36cd479b6b5-md5) 大写 hex。
+- (NSDictionary *)neteaseEapiPost:(NSString *)apiPath
+                          payload:(NSDictionary *)payload
+                      cookiePairs:(NSArray<NSArray<NSString *> *> *)pairs
+                        statusOut:(NSInteger *)statusOut {
+    if (statusOut) *statusOut = 0;
+    NSMutableDictionary<NSString *, NSString *> *cookies = [NSMutableDictionary dictionary];
+    for (NSArray<NSString *> *pair in pairs) {
+        if (pair.count == 2) cookies[pair[0]] = pair[1];
+    }
+    NSString *deviceID = cookies[@"deviceId"]
+        ?: [self persistedSyntheticValueForKey:@"cdt.ncblDeviceID"
+            generator:^NSString * { return [self randomHex:26 uppercase:YES]; }];
+    long long nowMS = (long long)(NSDate.date.timeIntervalSince1970 * 1000);
+    NSString *requestId = [NSString stringWithFormat:@"%lld_%04u", nowMS,
+                           arc4random_uniform(10000)];
+    NSDictionary<NSString *, NSString *> *header = @{
+        @"os": @"pc", @"appver": @"3.1.17.204416",
+        @"osver": @"Microsoft-Windows-10-Professional-build-19045-64bit",
+        @"deviceId": deviceID ?: @"", @"versioncode": @"140", @"mobilename": @"",
+        @"buildver": [NSString stringWithFormat:@"%lld",
+                       (long long)NSDate.date.timeIntervalSince1970],
+        @"resolution": @"1920x1080", @"channel": @"netease",
+        @"requestId": requestId, @"__csrf": cookies[@"__csrf"] ?: @"",
+    };
+    NSMutableDictionary *textObject = [NSMutableDictionary dictionaryWithDictionary:payload ?: @{}];
+    textObject[@"header"] = header;
+    textObject[@"e_r"] = @NO;
+    NSData *textData = [NSJSONSerialization dataWithJSONObject:textObject options:0 error:nil];
+    if (!textData) return nil;
+    NSString *text = [[NSString alloc] initWithData:textData encoding:NSUTF8StringEncoding] ?: @"";
+    NSString *digest = [self qqMD5Hex:[NSString stringWithFormat:@"nobody%@use%@md5forencrypt",
+                                       apiPath, text] uppercase:NO];
+    NSString *joined = [NSString stringWithFormat:@"%@-36cd479b6b5-%@-36cd479b6b5-%@",
+                        apiPath, text, digest];
+    NSData *joinedData = [joined dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *keyData = [@"e82ckenh8dichen8" dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableData *encrypted = [NSMutableData dataWithLength:joinedData.length + kCCBlockSizeAES128];
+    size_t encryptedLength = 0;
+    CCCryptorStatus cryptStatus = CCCrypt(kCCEncrypt, kCCAlgorithmAES,
+        kCCOptionPKCS7Padding | kCCOptionECBMode,
+        keyData.bytes, kCCKeySizeAES128, NULL,
+        joinedData.bytes, joinedData.length,
+        encrypted.mutableBytes, encrypted.length, &encryptedLength);
+    if (cryptStatus != kCCSuccess) return nil;
+    encrypted.length = encryptedLength;
+    const uint8_t *bytes = encrypted.bytes;
+    NSMutableString *params = [NSMutableString stringWithCapacity:encryptedLength * 2];
+    for (NSUInteger i = 0; i < encryptedLength; i++) [params appendFormat:@"%02X", bytes[i]];
+    NSMutableArray<NSString *> *cookieParts = [NSMutableArray array];
+    for (NSArray<NSString *> *pair in pairs) {
+        if (pair.count == 2) {
+            [cookieParts addObject:[NSString stringWithFormat:@"%@=%@", pair[0], pair[1]]];
+        }
+    }
+    for (NSString *key in header) {
+        [cookieParts addObject:[NSString stringWithFormat:@"%@=%@", key, header[key]]];
+    }
+    NSString *urlPath = [apiPath hasPrefix:@"/api"]
+        ? [apiPath substringFromIndex:4] : apiPath;
+    NSURL *url = [NSURL URLWithString:
+        [@"https://interface.music.163.com/eapi" stringByAppendingString:urlPath]];
+    if (!url) return nil;
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.HTTPMethod = @"POST";
+    request.timeoutInterval = 15;
+    [request setValue:@"application/x-www-form-urlencoded"
+        forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"https://music.163.com" forHTTPHeaderField:@"Referer"];
+    [request setValue:@"NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)"
+        forHTTPHeaderField:@"User-Agent"];
+    [request setValue:[cookieParts componentsJoinedByString:@"; "] forHTTPHeaderField:@"Cookie"];
+    request.HTTPBody = [[NSString stringWithFormat:@"params=%@", params]
+        dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *response = [self qishuiHTTP:request timeout:15];
+    if (statusOut) *statusOut = [response[@"status"] integerValue];
+    NSData *data = response[@"data"];
+    if (!data.length) return nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [parsed isKindOfClass:[NSDictionary class]] ? parsed : nil;
+}
+
+- (void)fetchNeteaseCloudStat {
+    NSString *prefix = @"网易云云端累计听歌：";
+    NSArray<NSArray<NSString *> *> *pairs = [self desktopCookiePairs];
+    if (!pairs.count) {
+        [self storeCloudStatText:[prefix stringByAppendingString:@"未登录"] forKey:@"netease"];
+        CDTLog(@"[netease] cloud_stat 未登录（无 MUSIC_U）");
+        return;
+    }
+    NSDictionary<NSString *, NSString *> *credentials = [self credentialsForProvider:@"netease"];
+    NSString *uid = [credentials[@"userid"] ?: @""
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!uid.length) {
+        NSInteger accountStatus = 0;
+        NSDictionary *account = [self neteaseEapiPost:@"/api/nuser/account/get"
+            payload:@{} cookiePairs:pairs statusOut:&accountStatus];
+        NSDictionary *profile = [account[@"profile"] isKindOfClass:[NSDictionary class]]
+            ? account[@"profile"] : nil;
+        uid = [self stringValue:profile[@"userId"]] ?: @"";
+        if (!uid.length) {
+            [self storeCloudStatText:[prefix stringByAppendingString:@"—（获取失败）"]
+                              forKey:@"netease"];
+            CDTLog(@"[netease] cloud_stat HTTP %ld account/get 未取到 uid code=%@",
+                   (long)accountStatus, account[@"code"] ?: @"?");
+            return;
+        }
+    }
+    NSInteger status = 0;
+    NSDictionary *root = [self neteaseEapiPost:
+        [NSString stringWithFormat:@"/api/v1/user/detail/%@", uid]
+        payload:@{} cookiePairs:pairs statusOut:&status];
+    NSInteger code = [root[@"code"] integerValue];
+    if (root && code == 301) {
+        [self storeCloudStatText:[prefix stringByAppendingString:@"未登录"] forKey:@"netease"];
+        CDTLog(@"[netease] cloud_stat HTTP %ld code=301 登录失效", (long)status);
+        return;
+    }
+    id listen = root[@"listenSongs"];
+    NSString *listenText = (listen && ![listen isKindOfClass:[NSNull class]])
+        ? [self stringValue:listen] : nil;
+    if (root && listenText.length) {
+        [self storeCloudStatText:[NSString stringWithFormat:@"%@%@ 首", prefix, listenText]
+                          forKey:@"netease"];
+        CDTLog(@"[netease] cloud_stat HTTP %ld code=%ld listenSongs=%@",
+               (long)status, (long)code, listenText);
+    } else {
+        [self storeCloudStatText:[prefix stringByAppendingString:@"—（获取失败）"] forKey:@"netease"];
+        CDTLog(@"[netease] cloud_stat HTTP %ld code=%@ listenSongs=%@ 获取失败",
+               (long)status, root[@"code"] ?: @"?", listen ?: @"?");
+    }
+}
+
+- (NSDictionary *)qqCloudBarType:(NSInteger)type
+                            date:(NSString *)date
+                     credentials:(NSDictionary *)cred
+                       statusOut:(NSInteger *)statusOut
+                         codeOut:(NSInteger *)codeOut {
+    NSMutableDictionary *param = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"type": @(type), @"optionType": @1, @"token": @"", @"uin": @"", @"version": @"v2",
+    }];
+    if (date.length) param[@"date"] = date;
+    NSDictionary *result = [self qqMusicu:@"music.individuation.ListenReportSvr"
+                                   method:@"GetBar" param:param
+                              credentials:cred includeAuth:YES];
+    if (statusOut) *statusOut = [result[@"status"] integerValue];
+    if (codeOut) *codeOut = [result[@"code"] integerValue];
+    return [result[@"data"] isKindOfClass:[NSDictionary class]] ? result[@"data"] : nil;
+}
+
+static NSNumber *CDTQQCloudListenTimeSec(NSDictionary *data) {
+    if (![data isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *listenTime = [data[@"listenTime"] isKindOfClass:[NSDictionary class]]
+        ? data[@"listenTime"] : nil;
+    return CDTNumberFromJSONValue(listenTime[@"listenTimeSec"]);
+}
+
+- (void)fetchQQCloudStat {
+    NSString *weekPrefix = @"QQ 音乐本周云端听歌：";
+    NSDictionary *cred = [self qqCredentials];
+    if (!cred) {
+        [self storeCloudStatText:@"—" forKey:@"qq.metric2"];
+        [self storeCloudStatText:[weekPrefix stringByAppendingString:@"未登录"] forKey:@"qq.cloud"];
+        CDTLog(@"[qq] cloud_stat 未登录（无 QQ 凭证）");
+        return;
+    }
+    NSInteger weekStatus = 0, weekCode = 0;
+    NSDictionary *weekData = [self qqCloudBarType:2 date:nil credentials:cred
+                                        statusOut:&weekStatus codeOut:&weekCode];
+    NSNumber *weekSec = CDTQQCloudListenTimeSec(weekData);
+    if ([self qqIsExpiredCode:weekCode]) {
+        [self storeCloudStatText:@"—" forKey:@"qq.metric2"];
+        [self storeCloudStatText:[weekPrefix stringByAppendingString:@"未登录"] forKey:@"qq.cloud"];
+        CDTLog(@"[qq] cloud_stat week HTTP %ld code=%ld 登录失效",
+               (long)weekStatus, (long)weekCode);
+        return;
+    }
+    if (weekSec) {
+        [self storeCloudStatText:[weekPrefix stringByAppendingString:
+            CDTCloudDurationText(weekSec.longLongValue)] forKey:@"qq.cloud"];
+        CDTLog(@"[qq] cloud_stat week HTTP %ld code=%ld listenTimeSec=%lld",
+               (long)weekStatus, (long)weekCode, weekSec.longLongValue);
+    } else {
+        [self storeCloudStatText:[weekPrefix stringByAppendingString:@"—（获取失败）"]
+                          forKey:@"qq.cloud"];
+        CDTLog(@"[qq] cloud_stat week HTTP %ld code=%ld 无 listenTimeSec",
+               (long)weekStatus, (long)weekCode);
+    }
+    // 云端累计：官方听歌报告本年度 GetBar（type=4 + 当年 date），失败回退总览 GetOverview。
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    formatter.timeZone = [NSTimeZone timeZoneWithName:@"Asia/Shanghai"];
+    formatter.dateFormat = @"yyyy";
+    NSString *year = [formatter stringFromDate:NSDate.date] ?: @"";
+    NSInteger totalStatus = 0, totalCode = 0;
+    NSDictionary *yearData = [self qqCloudBarType:4 date:year credentials:cred
+                                        statusOut:&totalStatus codeOut:&totalCode];
+    NSNumber *totalSec = CDTQQCloudListenTimeSec(yearData);
+    NSString *totalSource = [NSString stringWithFormat:@"GetBar year %@", year];
+    if (!totalSec) {
+        NSDictionary *overviewResult = [self qqMusicu:@"music.individuation.ListenReportSvr"
+            method:@"GetOverview" param:@{} credentials:cred includeAuth:YES];
+        totalStatus = [overviewResult[@"status"] integerValue];
+        totalCode = [overviewResult[@"code"] integerValue];
+        NSDictionary *overviewData = [overviewResult[@"data"] isKindOfClass:[NSDictionary class]]
+            ? overviewResult[@"data"] : nil;
+        totalSec = CDTQQCloudListenTimeSec(overviewData);
+        totalSource = @"GetOverview";
+    }
+    if (totalSec) {
+        [self storeCloudStatText:CDTCloudDurationText(totalSec.longLongValue)
+                          forKey:@"qq.metric2"];
+        CDTLog(@"[qq] cloud_stat total HTTP %ld code=%ld listenTimeSec=%lld source=%@",
+               (long)totalStatus, (long)totalCode, totalSec.longLongValue, totalSource);
+    } else {
+        [self storeCloudStatText:@"—（获取失败）" forKey:@"qq.metric2"];
+        CDTLog(@"[qq] cloud_stat total HTTP %ld code=%ld 获取失败 source=%@",
+               (long)totalStatus, (long)totalCode, totalSource);
+    }
+}
+
+- (void)fetchQishuiCloudStat {
+    NSString *prefix = @"汽水音乐本周云端听歌：";
+    NSDictionary<NSString *, NSString *> *credentials = [self credentialsForProvider:@"qishui"];
+    NSString *cookieHeader = [self qishuiCookieHeaderWithCredentials:credentials ?: @{}];
+    if (!cookieHeader.length && !credentials[@"userid"].length) {
+        [self storeCloudStatText:[prefix stringByAppendingString:@"未登录"] forKey:@"qishui"];
+        CDTLog(@"[qishui] cloud_stat 未登录（无 Cookie）");
+        return;
+    }
+    [self qishuiEnsureDeviceRegistered];
+    NSString *deviceID = [self qishuiDeviceID];
+    NSData *bodyData = [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *url = [NSString stringWithFormat:@"https://api.qishui.com/luna/me/listen_stats?%@",
+                     [self qishuiCommonQueryWithDeviceID:deviceID]];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    request.HTTPMethod = @"POST";
+    [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"LunaPC/4.0.0(604844871)" forHTTPHeaderField:@"User-Agent"];
+    [self qishuiApplyStubToRequest:request bodyData:bodyData];
+    BOOL signedOK = [self qishuiApplySignatureToRequest:request bodyData:bodyData
+                                           allowRefresh:NO retried:NO logFailure:NO];
+    if (cookieHeader.length) [request setValue:cookieHeader forHTTPHeaderField:@"Cookie"];
+    request.HTTPBody = bodyData;
+    NSDictionary *response = [self qishuiHTTP:request timeout:15];
+    NSInteger status = [response[@"status"] integerValue];
+    NSData *data = response[@"data"];
+    id parsed = data.length
+        ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    NSDictionary *root = [parsed isKindOfClass:[NSDictionary class]] ? parsed : nil;
+    NSInteger code = 0;
+    for (NSString *key in @[@"status_code", @"code", @"err_code"]) {
+        NSNumber *value = CDTNumberFromJSONValue(root[key]);
+        if (value) { code = value.integerValue; break; }
+    }
+    if (code == 1000016 || code == 1000001 || status == 401) {
+        [self storeCloudStatText:[prefix stringByAppendingString:@"未登录"] forKey:@"qishui"];
+        CDTLog(@"[qishui] cloud_stat HTTP %ld code=%ld signed=%d 登录失效",
+               (long)status, (long)code, signedOK ? 1 : 0);
+        return;
+    }
+    NSDictionary *mine = [root[@"my_listen_duration"] isKindOfClass:[NSDictionary class]]
+        ? root[@"my_listen_duration"] : nil;
+    if (!mine) {
+        NSDictionary *friendRankings = [root[@"friend_rankings"] isKindOfClass:[NSDictionary class]]
+            ? root[@"friend_rankings"] : nil;
+        mine = [friendRankings[@"my_listen_duration"] isKindOfClass:[NSDictionary class]]
+            ? friendRankings[@"my_listen_duration"] : nil;
+    }
+    NSNumber *weekSec = CDTNumberFromJSONValue(mine[@"week_duration"]);
+    NSNumber *totalSec = CDTNumberFromJSONValue(mine[@"total_duration"]);
+    if (!weekSec && !totalSec) {
+        id listen = CDTFindJSONValue(root, @"listen_duration", 0);
+        if ([listen isKindOfClass:[NSDictionary class]]) {
+            weekSec = CDTNumberFromJSONValue(listen[@"week_duration"]);
+            totalSec = CDTNumberFromJSONValue(listen[@"total_duration"]);
+        }
+    }
+    if (weekSec || totalSec) {
+        NSString *detail = nil;
+        if (weekSec) {
+            detail = CDTCloudDurationText(weekSec.longLongValue);
+            if (totalSec) {
+                detail = [NSString stringWithFormat:@"%@（累计 %@）", detail,
+                          CDTCloudDurationText(totalSec.longLongValue)];
+            }
+        } else {
+            detail = [NSString stringWithFormat:@"—（累计 %@）",
+                      CDTCloudDurationText(totalSec.longLongValue)];
+        }
+        [self storeCloudStatText:[prefix stringByAppendingString:detail] forKey:@"qishui"];
+        CDTLog(@"[qishui] cloud_stat HTTP %ld code=%ld signed=%d week=%@ total=%@",
+               (long)status, (long)code, signedOK ? 1 : 0,
+               weekSec ?: @"?", totalSec ?: @"?");
+    } else {
+        [self storeCloudStatText:[prefix stringByAppendingString:@"—（获取失败）"] forKey:@"qishui"];
+        CDTLog(@"[qishui] cloud_stat HTTP %ld code=%ld signed=%d 无 listen_duration body=%@",
+               (long)status, (long)code, signedOK ? 1 : 0,
+               [self qishuiSanitizedBodySummary:data]);
+    }
+}
+
+- (void)fetchKugouCloudStat {
+    NSString *prefix = @"酷狗云端累计听歌：";
+    NSDictionary<NSString *, NSString *> *credentials = [self kugouCredentials];
+    if (!credentials[@"token"].length || ![credentials[@"userid"] longLongValue]) {
+        [self storeCloudStatText:[prefix stringByAppendingString:@"未登录"] forKey:@"kugou"];
+        CDTLog(@"[kugou] cloud_stat 未登录（无 token/userid）");
+        return;
+    }
+    NSInteger status = 0;
+    NSDictionary *query = [self kugouGradeRequest:credentials report:NO dSec:0 diffSec:0
+                                        httpStatus:&status];
+    NSDictionary *data = [query[@"data"] isKindOfClass:[NSDictionary class]] ? query[@"data"] : nil;
+    NSNumber *dSec = CDTNumberFromJSONValue(data[@"d_sec"]);
+    if (dSec) {
+        [self storeCloudStatText:[prefix stringByAppendingString:
+            CDTCloudDurationText(dSec.longLongValue)] forKey:@"kugou"];
+        CDTLog(@"[kugou] cloud_stat HTTP %ld status=%@ error_code=%@ d_sec=%lld",
+               (long)status, query[@"status"] ?: @"?", query[@"error_code"] ?: @"?",
+               dSec.longLongValue);
+    } else {
+        [self storeCloudStatText:[prefix stringByAppendingString:@"—（获取失败）"] forKey:@"kugou"];
+        CDTLog(@"[kugou] cloud_stat HTTP %ld status=%@ error_code=%@ 获取失败",
+               (long)status, query[@"status"] ?: @"?", query[@"error_code"] ?: @"?");
+    }
 }
 
 #pragma mark - 启动
@@ -4338,6 +4800,12 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
 @property (nonatomic, strong) UITextField *signerURLField;
 @property (nonatomic, strong) UITextField *signerTokenField;
 @property (nonatomic, assign) BOOL signerAutoFillAttempted;
+// 0.6.16：云端官方数据异步刷新时直接更新的标签引用（主线程）。
+@property (nonatomic, strong) UILabel *neteaseCloudLabel;
+@property (nonatomic, strong) UILabel *qqMetric2Label;
+@property (nonatomic, strong) UILabel *qqCloudLabel;
+@property (nonatomic, strong) UILabel *qishuiCloudLabel;
+@property (nonatomic, strong) UILabel *kugouCloudLabel;
 @end
 
 @implementation CDTSyncPanelViewController
@@ -4410,7 +4878,9 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
 }
 
 // 一列指标：大号粗体数值 + 下方灰色小标签（照截图三列）。
-- (UIStackView *)metricValue:(NSString *)value label:(NSString *)label {
+// 0.6.16：valueOut 返回数值 UILabel 引用，供云端数据异步刷新。
+- (UIStackView *)metricValue:(NSString *)value label:(NSString *)label
+                  valueLabel:(UILabel **)valueOut {
     UILabel *valueLabel = [self label:value
                                  font:[UIFont systemFontOfSize:(value.length > 7 ? 14 : 18)
                                                          weight:UIFontWeightBold]
@@ -4418,6 +4888,7 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
     valueLabel.numberOfLines = 1;
     valueLabel.adjustsFontSizeToFitWidth = YES;
     valueLabel.minimumScaleFactor = 0.6;
+    if (valueOut) *valueOut = valueLabel;
     UILabel *caption = [self label:label font:[UIFont systemFontOfSize:12]
                              color:UIColor.secondaryLabelColor];
     UIStackView *column = [[UIStackView alloc] initWithArrangedSubviews:@[valueLabel, caption]];
@@ -4433,7 +4904,8 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
            metric2:(NSString *)metric2 caption2:(NSString *)caption2
                 cloud:(NSString *)cloud desc:(NSString *)desc
               pending:(NSUInteger)pending on:(BOOL)on action:(SEL)action
-               toggle:(UISwitch **)toggleOut {
+               toggle:(UISwitch **)toggleOut
+         metric2Label:(UILabel **)metric2Out cloudLabel:(UILabel **)cloudOut {
     NSDictionary *stats = [[CDTObserver shared] statsForPlatform:platform];
     NSString *status = !on ? @"已关闭"
         : (pending > 0 ? @"等待同步"
@@ -4458,10 +4930,13 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
     titleRow.spacing = 8;
     titleRow.alignment = UIStackViewAlignmentCenter;
 
+    UILabel *metric2Label = nil;
+    UILabel *metric1Label = nil;
+    UILabel *statusLabel = nil;
     UIStackView *metrics = [[UIStackView alloc] initWithArrangedSubviews:@[
-        [self metricValue:metric1 label:caption1],
-        [self metricValue:metric2 label:caption2],
-        [self metricValue:status label:@"状态"]]];
+        [self metricValue:metric1 label:caption1 valueLabel:&metric1Label],
+        [self metricValue:metric2 label:caption2 valueLabel:&metric2Label],
+        [self metricValue:status label:@"状态" valueLabel:&statusLabel]]];
     metrics.axis = UILayoutConstraintAxisHorizontal;
     metrics.distribution = UIStackViewDistributionFillEqually;
     metrics.spacing = 10;
@@ -4469,6 +4944,8 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
 
     UILabel *cloudLabel = [self label:cloud font:[UIFont systemFontOfSize:13]
                                 color:UIColor.secondaryLabelColor];
+    if (metric2Out) *metric2Out = metric2Label;
+    if (cloudOut) *cloudOut = cloudLabel;
     UILabel *descLabel = [self label:desc font:[UIFont systemFontOfSize:13]
                                color:UIColor.secondaryLabelColor];
     NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
@@ -4535,42 +5012,57 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
         [close.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
     ]];
 
+    UILabel *cloudLabel = nil;
+    UILabel *metric2Label = nil;
     UIView *neteaseCard = [self cardTitle:@"网易云音乐" symbol:@"waveform.circle.fill"
         platform:@"netease"
         metric1:[self durationText:[netease[@"seconds"] integerValue]] caption1:@"本机已提交"
         metric2:[NSString stringWithFormat:@"%@", netease[@"songs"]] caption2:@"歌曲数"
-        cloud:@"网易云云端播放次数：—"
-        desc:@"播放歌曲达到有效时长后，插件会提交实际收听时长。这里显示本机已提交的累计量，网易云听歌足迹的入账结果以官方统计为准。"
+        cloud:[observer cloudStatTextForKey:@"netease" fallback:@"网易云云端累计听歌：—"]
+        desc:@"播放歌曲达到有效时长后，插件会提交实际收听时长。这里显示本机已提交的累计量；云端数据取网易云官方用户详情 listenSongs，以官方统计为准。"
         pending:[observer pendingSegments].count
-        on:CDTNetEaseSyncEnabled() action:@selector(neteaseSwitchChanged) toggle:&toggle];
+        on:CDTNetEaseSyncEnabled() action:@selector(neteaseSwitchChanged) toggle:&toggle
+        metric2Label:NULL cloudLabel:&cloudLabel];
     self.neteaseSwitch = toggle;
+    self.neteaseCloudLabel = cloudLabel;
+    cloudLabel = nil;
+    metric2Label = nil;
     UIView *qqCard = [self cardTitle:@"QQ 音乐" symbol:@"music.note"
         platform:@"qq"
         metric1:[self durationText:[qq[@"todaySeconds"] integerValue]] caption1:@"今日已上报"
-        metric2:@"—" caption2:@"云端累计"
-        cloud:@"QQ 音乐本周云端听歌：—"
-        desc:@"播放 QQ 音乐曲目达到有效时长后，插件会通过官方时长接口自动上报实际收听秒数，云端累计以 QQ 音乐官方返回为准。"
+        metric2:[observer cloudStatTextForKey:@"qq.metric2" fallback:@"—"] caption2:@"云端累计"
+        cloud:[observer cloudStatTextForKey:@"qq.cloud" fallback:@"QQ 音乐本周云端听歌：—"]
+        desc:@"播放 QQ 音乐曲目达到有效时长后，插件会通过官方时长接口自动上报实际收听秒数；云端累计与本周时长取 QQ 音乐官方听歌报告（本年度累计 / 本周），以官方返回为准。"
         pending:[observer qqPendingSegments].count
-        on:CDTQQSyncEnabled() action:@selector(qqSwitchChanged) toggle:&toggle];
+        on:CDTQQSyncEnabled() action:@selector(qqSwitchChanged) toggle:&toggle
+        metric2Label:&metric2Label cloudLabel:&cloudLabel];
     self.qqSwitch = toggle;
+    self.qqMetric2Label = metric2Label;
+    self.qqCloudLabel = cloudLabel;
+    cloudLabel = nil;
     UIView *qishuiCard = [self cardTitle:@"汽水音乐" symbol:@"drop.fill"
         platform:@"qishui"
         metric1:[self durationText:[qishui[@"seconds"] integerValue]] caption1:@"本机已提交"
         metric2:[NSString stringWithFormat:@"%@", qishui[@"songs"]] caption2:@"歌曲数"
-        cloud:@"汽水音乐本周云端听歌：—"
-        desc:@"播放汽水音乐曲目达到有效时长后，插件会提交实际收听时长。汽水按周结算，官方统计有延迟，入账结果以官方统计为准。"
+        cloud:[observer cloudStatTextForKey:@"qishui" fallback:@"汽水音乐本周云端听歌：—"]
+        desc:@"播放汽水音乐曲目达到有效时长后，插件会提交实际收听时长；云端时长取汽水官方 /luna/me/listen_stats 的本周与累计值，官方统计有延迟，以官方为准。"
         pending:[observer qishuiPendingSegments].count
-        on:CDTQishuiSyncEnabled() action:@selector(qishuiSwitchChanged) toggle:&toggle];
+        on:CDTQishuiSyncEnabled() action:@selector(qishuiSwitchChanged) toggle:&toggle
+        metric2Label:NULL cloudLabel:&cloudLabel];
     self.qishuiSwitch = toggle;
+    self.qishuiCloudLabel = cloudLabel;
+    cloudLabel = nil;
     UIView *kugouCard = [self cardTitle:@"酷狗音乐" symbol:@"music.note"
         platform:@"kugou"
         metric1:[self durationText:[kugou[@"seconds"] integerValue]] caption1:@"本机已提交"
         metric2:[NSString stringWithFormat:@"%@", kugou[@"songs"]] caption2:@"歌曲数"
-        cloud:@"酷狗云端累计听歌：—"
-        desc:@"播放酷狗音乐曲目达到有效时长后，插件会按官方等级时长接口同步实际收听秒数，云端累计以酷狗官方统计为准。"
+        cloud:[observer cloudStatTextForKey:@"kugou" fallback:@"酷狗云端累计听歌：—"]
+        desc:@"播放酷狗音乐曲目达到有效时长后，插件会按官方等级时长接口同步实际收听秒数；云端累计取酷狗官方等级时长，以官方统计为准。"
         pending:[observer kugouPendingSegments].count
-        on:CDTKugouSyncEnabled() action:@selector(kugouSwitchChanged) toggle:&toggle];
+        on:CDTKugouSyncEnabled() action:@selector(kugouSwitchChanged) toggle:&toggle
+        metric2Label:NULL cloudLabel:&cloudLabel];
     self.kugouSwitch = toggle;
+    self.kugouCloudLabel = cloudLabel;
 
     // 汽水签名机设置：地址/token 存 NSUserDefaults，token 不进日志。
     UIView *signerCard = [[UIView alloc] init];
@@ -4673,6 +5165,23 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
     [self rebuild];
 }
 
+// 0.6.16：云端官方数据刷新完成后（主线程回调）直接更新对应标签，不重建整个面板。
+- (void)applyCloudStatsTexts {
+    CDTObserver *observer = [CDTObserver shared];
+    self.neteaseCloudLabel.text = [observer cloudStatTextForKey:@"netease"
+        fallback:@"网易云云端累计听歌：—"];
+    NSString *qqMetric2 = [observer cloudStatTextForKey:@"qq.metric2" fallback:@"—"];
+    self.qqMetric2Label.text = qqMetric2;
+    self.qqMetric2Label.font = [UIFont systemFontOfSize:(qqMetric2.length > 7 ? 14 : 18)
+                                                  weight:UIFontWeightBold];
+    self.qqCloudLabel.text = [observer cloudStatTextForKey:@"qq.cloud"
+        fallback:@"QQ 音乐本周云端听歌：—"];
+    self.qishuiCloudLabel.text = [observer cloudStatTextForKey:@"qishui"
+        fallback:@"汽水音乐本周云端听歌：—"];
+    self.kugouCloudLabel.text = [observer cloudStatTextForKey:@"kugou"
+        fallback:@"酷狗云端累计听歌：—"];
+}
+
 - (void)traitCollectionDidChange:(UITraitCollection *)previous {
     [super traitCollectionDidChange:previous];
     if ([self.traitCollection hasDifferentColorAppearanceComparedToTraitCollection:previous])
@@ -4683,6 +5192,12 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
     [super viewWillAppear:animated];
     [self.navigationController setNavigationBarHidden:YES animated:animated];
     [self rebuild]; // 回主面板刷新累计/状态/最近上报
+    [self applyCloudStatsTexts];
+    // 0.6.16：打开面板异步刷新四平台云端官方数据（60 秒节流，主线程回调更新标签）。
+    __weak typeof(self) weakSelf = self;
+    [[CDTObserver shared] refreshCloudStatsForce:NO completion:^{
+        [weakSelf applyCloudStatsTexts];
+    }];
 }
 
 - (void)openLog {
