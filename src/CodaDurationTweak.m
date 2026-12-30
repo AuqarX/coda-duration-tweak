@@ -56,7 +56,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.19";
+static NSString *const CDTVersion = @"0.6.20";
 
 // ---------------------------------------------------------------- 日志
 
@@ -4210,13 +4210,17 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
 // 云端行/说明段落/最近上报相对时间；开关保留卡内右上，日志入口保留。
 // 数值用本机累计统计（0.4.2 起记，今日已上报 0.4.3 起按日记），
 // 云端数取不到显示 — 不编。
-@interface CDTSyncPanelViewController : UIViewController
+@interface CDTSyncPanelViewController : UIViewController <UITextFieldDelegate>
 @property (nonatomic, strong) UISwitch *neteaseSwitch;
 @property (nonatomic, strong) UISwitch *qqSwitch;
 @property (nonatomic, strong) UISwitch *qishuiSwitch;
 @property (nonatomic, strong) UISwitch *kugouSwitch;
 @property (nonatomic, strong) UITextField *qishuiDeviceIDField;
 @property (nonatomic, strong) UITextField *qishuiInstallIDField;
+@property (nonatomic, weak) UIScrollView *panelScrollView;
+@property (nonatomic, weak) UIButton *qishuiSaveButton;
+@property (nonatomic, weak) UILabel *qishuiFingerprintHintLabel;
+@property (nonatomic, assign) CGFloat keyboardOverlap;
 // 0.6.16：云端官方数据异步刷新时直接更新的标签引用（主线程）。
 @property (nonatomic, strong) UILabel *neteaseCloudLabel;
 @property (nonatomic, strong) UILabel *qqMetric2Label;
@@ -4394,6 +4398,9 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
 }
 
 - (void)rebuild {
+    // 0.6.20：重建保留滚动位置与键盘 inset，避免面板上下跳动重叠。
+    CGPoint savedOffset = self.panelScrollView.contentOffset;
+    BOOL hadScroll = self.panelScrollView != nil;
     for (UIView *subview in [self.view.subviews copy]) [subview removeFromSuperview];
     CDTObserver *observer = [CDTObserver shared];
     NSDictionary *netease = [observer statsForPlatform:@"netease"];
@@ -4498,9 +4505,11 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
                                       font:[UIFont systemFontOfSize:13]
                                      color:fingerprintOK ? UIColor.secondaryLabelColor : UIColor.systemOrangeColor];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *prevDeviceText = self.qishuiDeviceIDField.text;
+    NSString *prevInstallText = self.qishuiInstallIDField.text;
     UITextField *deviceField = [[UITextField alloc] init];
     deviceField.placeholder = @"device_id（16 位纯数字）";
-    deviceField.text = [defaults stringForKey:@"cdt.qishuiUserDeviceID"] ?: @"";
+    deviceField.text = prevDeviceText ?: ([defaults stringForKey:@"cdt.qishuiUserDeviceID"] ?: @"");
     deviceField.keyboardType = UIKeyboardTypeNumberPad;
     deviceField.autocapitalizationType = UITextAutocapitalizationTypeNone;
     deviceField.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -4509,21 +4518,44 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
     self.qishuiDeviceIDField = deviceField;
     UITextField *installField = [[UITextField alloc] init];
     installField.placeholder = @"install_id（16 位纯数字）";
-    installField.text = [defaults stringForKey:@"cdt.qishuiUserInstallID"] ?: @"";
+    installField.text = prevInstallText ?: ([defaults stringForKey:@"cdt.qishuiUserInstallID"] ?: @"");
     installField.keyboardType = UIKeyboardTypeNumberPad;
     installField.autocapitalizationType = UITextAutocapitalizationTypeNone;
     installField.autocorrectionType = UITextAutocorrectionTypeNo;
     installField.borderStyle = UITextBorderStyleRoundedRect;
     installField.font = [UIFont systemFontOfSize:14];
     self.qishuiInstallIDField = installField;
+    // 0.6.20 键盘修复：两栏共用「完成」工具栏（数字键盘无 return 键）、
+    // delegate 过滤非数字、编辑变化实时提示位数。
+    UIToolbar *keyboardToolbar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 0, 44)];
+    UIBarButtonItem *flexible = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+    UIBarButtonItem *doneItem = [[UIBarButtonItem alloc] initWithTitle:@"完成"
+        style:UIBarButtonItemStyleDone target:self action:@selector(dismissKeyboard)];
+    keyboardToolbar.items = @[flexible, doneItem];
+    for (UITextField *field in @[deviceField, installField]) {
+        field.delegate = self;
+        field.inputAccessoryView = keyboardToolbar;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.textContentType = UITextContentTypeOneTimeCode;
+        [field addTarget:self action:@selector(fingerprintFieldChanged:)
+            forControlEvents:UIControlEventEditingChanged];
+    }
+    UILabel *hintLabel = [self label:@""
+
+                                 font:[UIFont systemFontOfSize:12]
+                                color:UIColor.systemOrangeColor];
+    hintLabel.hidden = YES;
+    self.qishuiFingerprintHintLabel = hintLabel;
     UIButton *saveButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [saveButton setTitle:@"保存指纹" forState:UIControlStateNormal];
     saveButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     [saveButton.heightAnchor constraintEqualToConstant:40].active = YES;
+    self.qishuiSaveButton = saveButton;
     [saveButton addTarget:self action:@selector(saveQishuiFingerprint)
         forControlEvents:UIControlEventTouchUpInside];
     UIStackView *fingerprintStack = [[UIStackView alloc] initWithArrangedSubviews:@[
-        fingerprintTitle, fingerprintDesc, deviceField, installField, saveButton]];
+        fingerprintTitle, fingerprintDesc, deviceField, installField, hintLabel, saveButton]];
     fingerprintStack.axis = UILayoutConstraintAxisVertical;
     fingerprintStack.spacing = 10;
     fingerprintStack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -4553,6 +4585,8 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
     content.translatesAutoresizingMaskIntoConstraints = NO;
 
     UIScrollView *scroll = [[UIScrollView alloc] init];
+    self.panelScrollView = scroll;
+    scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     scroll.alwaysBounceVertical = YES;
     [self.view addSubview:scroll];
@@ -4569,12 +4603,31 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
         [content.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-32],
         [content.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-40],
     ]];
+    if (self.keyboardOverlap > 0) {
+        UIEdgeInsets inset = scroll.contentInset;
+        inset.bottom = self.keyboardOverlap;
+        scroll.contentInset = inset;
+        scroll.verticalScrollIndicatorInsets = inset;
+    }
+    if (hadScroll) scroll.contentOffset = savedOffset;
+    [self fingerprintFieldChanged:nil];
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"听歌同步";
     self.view.backgroundColor = UIColor.systemBackgroundColor;
+    // 0.6.20：键盘避让（通知调滚动区 inset 并把输入框+保存键滚入可见区）
+    // 与点空白收键盘（不吞按钮/开关触摸）。
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(keyboardWillChangeFrame:)
+                   name:UIKeyboardWillChangeFrameNotification object:nil];
+    [center addObserver:self selector:@selector(keyboardWillHide:)
+                   name:UIKeyboardWillHideNotification object:nil];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(dismissKeyboard)];
+    tap.cancelsTouchesInView = NO;
+    [self.view addGestureRecognizer:tap];
     [self rebuild];
 }
 
@@ -4646,12 +4699,103 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
     [self rebuild];
 }
 
+- (void)dismissKeyboard { [self.view endEditing:YES]; }
+
+- (void)keyboardWillChangeFrame:(NSNotification *)note {
+    CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGRect inView = [self.view convertRect:endFrame fromView:nil];
+    CGFloat overlap = MAX(0, CGRectGetMaxY(self.view.bounds) - CGRectGetMinY(inView));
+    self.keyboardOverlap = overlap;
+    UIScrollView *scroll = self.panelScrollView;
+    if (!scroll) return;
+    UIEdgeInsets inset = scroll.contentInset;
+    inset.bottom = overlap;
+    scroll.contentInset = inset;
+    scroll.verticalScrollIndicatorInsets = inset;
+    if (overlap > 0) {
+        // 输入框与保存按钮整块滚到键盘上方，保证可见可点。
+        UIView *target = self.qishuiSaveButton ?: self.qishuiInstallIDField;
+        if (target) {
+            CGRect rect = [target convertRect:target.bounds toView:scroll];
+            rect.origin.y -= 120; // 连同上方两栏一起露出
+            rect.size.height += 120;
+            [scroll scrollRectToVisible:rect animated:YES];
+        }
+    }
+}
+
+- (void)textFieldDidBeginEditing:(UITextField *)textField {
+    // 点哪栏滚哪栏：当前输入框+保存按钮整块露在键盘上方。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIScrollView *scroll = self.panelScrollView;
+        UIView *target = self.qishuiSaveButton ?: textField;
+        if (!scroll || !target) return;
+        CGRect rect = [target convertRect:target.bounds toView:scroll];
+        rect.origin.y -= 160;
+        rect.size.height += 160;
+        [scroll scrollRectToVisible:rect animated:YES];
+    });
+}
+
+- (void)keyboardWillHide:(NSNotification *)note {
+    self.keyboardOverlap = 0;
+    UIScrollView *scroll = self.panelScrollView;
+    if (!scroll) return;
+    UIEdgeInsets inset = scroll.contentInset;
+    inset.bottom = 0;
+    scroll.contentInset = inset;
+    scroll.verticalScrollIndicatorInsets = inset;
+}
+
+// 粘贴/输入只留数字、不截断长数字；位数不对实时提示，保存时再拦。
+- (BOOL)textField:(UITextField *)textField
+    shouldChangeCharactersInRange:(NSRange)range
+                replacementString:(NSString *)string {
+    if (string.length == 0) return YES;
+    NSMutableString *digits = [NSMutableString string];
+    for (NSUInteger i = 0; i < string.length; i++) {
+        unichar c = [string characterAtIndex:i];
+        if (c >= '0' && c <= '9') [digits appendFormat:@"%C", c];
+    }
+    if ([digits isEqualToString:string]) return YES;
+    NSString *current = textField.text ?: @"";
+    textField.text = [current stringByReplacingCharactersInRange:range withString:digits];
+    [self fingerprintFieldChanged:textField];
+    return NO;
+}
+
+- (void)fingerprintFieldChanged:(UITextField *)field {
+    NSString *deviceID = self.qishuiDeviceIDField.text ?: @"";
+    NSString *installID = self.qishuiInstallIDField.text ?: @"";
+    NSMutableArray<NSString *> *issues = [NSMutableArray array];
+    if (deviceID.length > 0 && deviceID.length != 16)
+        [issues addObject:[NSString stringWithFormat:@"device_id 现在 %lu 位，应为 16 位",
+            (unsigned long)deviceID.length]];
+    if (installID.length > 0 && installID.length != 16)
+        [issues addObject:[NSString stringWithFormat:@"install_id 现在 %lu 位，应为 16 位",
+            (unsigned long)installID.length]];
+    self.qishuiFingerprintHintLabel.text =
+        [issues componentsJoinedByString:@"；"];
+    self.qishuiFingerprintHintLabel.hidden = issues.count == 0;
+}
+
 - (void)saveQishuiFingerprint {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSString *deviceID = [self.qishuiDeviceIDField.text ?: @""
         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSString *installID = [self.qishuiInstallIDField.text ?: @""
         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSCharacterSet *nonDigits = NSCharacterSet.decimalDigitCharacterSet.invertedSet;
+    BOOL valid = deviceID.length == 16 && installID.length == 16 &&
+        [deviceID rangeOfCharacterFromSet:nonDigits].location == NSNotFound &&
+        [installID rangeOfCharacterFromSet:nonDigits].location == NSNotFound;
+    if (!valid) {
+        self.qishuiFingerprintHintLabel.text =
+            @"两个号都必须是 16 位纯数字，检查后再保存（未保存）";
+        self.qishuiFingerprintHintLabel.hidden = NO;
+        CDTLog(@"[qishui] 设备指纹未保存：位数或格式不对 configured=NO");
+        return;
+    }
     [defaults setObject:deviceID forKey:@"cdt.qishuiUserDeviceID"];
     [defaults setObject:installID forKey:@"cdt.qishuiUserInstallID"];
     [self.view endEditing:YES];
