@@ -1,126 +1,17 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
-// 0.6.18：签名机主通道切 Serveo 固定子域名（免费隧道地址轮换、
-//        寿命短，手机取签 HTTP 0 成串），白名单新增
-//        .serveousercontent.com（校验不放松）；双地址兜底不变
-//        （Serveo 主、Pinggy 备）。
-// 0.6.17：签名机双地址兜底——signer-url.txt 可多行（第一行
-//        localhost.run 主地址、第二行 Pinggy 备地址，末行可为轮换
-//        token），白名单新增 .app.lhr.life（https、无 user/pass/
-//        port/path 校验不放松）；取签按发布列表顺序逐个尝试，失败
-//        自动切下一地址，不再一失败就覆盖成单一地址锁死。优先级：
-//        发布列表为主、面板手动填的地址作兜底且自动更新不覆盖手动值
-//        （手动地址可能是用户实测可达的通道，覆盖会重演 12-30 下午
-//        手动 lhr 被自动更新回 Pinggy 后 HTTP 0 成串）。
-// 0.6.16：四平台云端听歌数据接入——面板不再写死占位符，打开面板时异步
-//        （各平台 60 秒节流）拉真实官方云端统计并回主线程更新 UILabel：
-//        a) 网易云：eapi /v1/user/detail/{uid} 的 listenSongs（累计听歌数），
-//           uid 取凭证 userid，缺失时 eapi /nuser/account/get 兜底；
-//        b) QQ 音乐：musicu ListenReportSvr/GetBar（type=2 本周、type=4
-//           + 当年 date 本年度累计，失败回退 GetOverview）的
-//           listenTime.listenTimeSec，分别填 metric2 与本周云端行；
-//        c) 汽水音乐：POST /luna/me/listen_stats 的 my_listen_duration
-//           （week_duration 本周 / total_duration 累计，秒）；
-//        d) 酷狗音乐：get_grade_info 查询模式返回的 data.d_sec（累计秒）。
-//        未登录显示「未登录」，请求失败或字段缺失显示「—（获取失败）」并打
-//        [平台] cloud_stat HTTP ... 日志；结果缓存到 NSUserDefaults，绝不编造。
-// 0.6.15：签名机地址秒拉取 + 待补短退避——
-//        a) 拉签名机配置前先向 GitHub API 取 main 最新 commit SHA
-//           （Accept: application/vnd.github.sha，no-cache，12s 超时，校验
-//           40 位十六进制），把不可变 SHA 路径的 raw / ghfast 源排到多源
-//           最前，绕开 main 分支路径的 CDN 边缘缓存，隧道地址发布后秒级
-//           生效；取 SHA 失败或非法则退回原 main 多源兜底，原有安全校验
-//           （https、Pinggy 后缀、无 user/pass/port/path、长度、token
-//           字符集与长度）全部保留；
-//        b) 汽水待补发送前失败退避由 60s 起改为阶梯：首次 10s、再失败
-//           30s、之后 60s 起翻倍封顶 30min，并在退避到期时自动调度下一轮
-//           补发（不再干等下一条播放事件），撞在签名机推送前几秒失败也能
-//           十几秒内自动重试、拉到新地址后当场重签。
-// 0.6.14：修复汽水 audio_finish / player_metrics(finish) 漏发——
-//        a) 新增 qishuiFinishReported：Coda 播完切歌前先发一次 rate=0，pause
-//           结算把整首秒数按 pause 报掉并加满 reportedSeconds，0.5s 后切歌
-//           final 结算 segment=0 被 minimum=1 拦下，audio_finish 从未发出；
-//           切歌/单曲循环重播重置标记，final 且未报过 finish 时即使 segment=0
-//           也入队最终结算段（cappedPlayed >= (completed ? 1 : 5)）；
-//        b) audio_over / audio_finish / player_metrics(finish) 的 playedMS 用
-//           整首累计秒数（cumulativeSeconds），usage_statistics tick、每日累计
-//           与 played_media 仍按增量 seconds；增量 <=0 时跳过 played_media 和
-//           每日累加，仅发 mcs 的 audio_over + audio_finish + player_metrics(finish)；
-//        c) 开播段在 play action 前非阻塞尝试 POST /luna/pc/mcheck（PC 4.0.0
-//           抓包 Entry 50/103），取签失败或非 2xx 只记一行日志并跳过，不影响
-//           start 段 mcs / 最近播放 / play action。
-// 0.6.13：诊断与参数对齐包 + 日志分类筛选——
-//        a) 每进程首段打印一行无敏身份检查（user_id 位数/纯数字、device_id 位数，
-//           不打值）；mcs.zijieapi.com/v1/json 回包加脱敏摘要日志（异常回包、
-//           前 3 次或距上次 60 秒才打，避免刷屏）；
-//        b) 对齐 PC 4.0.0 抓包字段：applog custom user_vip_status=1，
-//           play action scene_name=track_reco / queue_type=daily_mix；
-//        c) 切回 12-27 晚 PC 4.0.0 抓包已验证能涨时长的真机指纹
-//           device_id=3515564171222387 / install_id=3515564171226483
-//           （覆盖 NSUserDefaults 旧缓存），不再走 device_register；
-//        d) 接入 /luna/me/music_wall 拉官方总时长（listen_duration
-//           total_duration / week_duration）进日志，300 秒节流；
-//        e) 日志页顶部加分类筛选（全部/汽水/网易云/QQ/酷狗/异常），复制支持
-//           当前筛选或全部日志；[ui] 设置页检测在简易日志下只在结论变化时
-//           记一行、签名/让位等高频日志去重，减少刷屏。
-// 0.6.12：签名机配置多源兜底——按序尝试 GitHub API raw（带
-//        Accept: application/vnd.github.raw+json 与 no-cache 头，避开
-//        raw.githubusercontent.com 5 分钟 CDN 缓存）、raw CDN、
-//        ghfast.top 国内免 VPN 直连代理，直到拿到 HTTP 200 且通过
-//        hostOK 校验的地址为止；全部失败打一条日志并走内置 token 兜底。
-// 0.6.11：签名机地址及时发布——地址源仍在本仓 main 的 signer-url.txt
-//        （不借其他仓）；watchdog 30 秒巡检发现隧道轮换即发布新地址，
-//        插件拉取带防缓存参数绕 raw CDN 缓存。
-// 0.6.10：device_register 端点修正——0.6.9 用 log.zijieapi.com
-//        /service/2/device_register/ 真机 404（TLB）；正确 host 为
-//        log.snssdk.com（字节 applog UriConfig 经典端点，aid=386088
-//        实测 200 返回 device_id_str/install_id_str）。query
-//        device_id/iid/fp 全 0，补 X-SS-STUB（body MD5 大写）。
-// 0.6.9：修回真机 0.6.3 参数——0.6.4 合入签名机时以 0.6.0 旧源码
-//        为底，覆盖了 0.6.3 已改好的真机形态：device_id/install_id
-//        是未注册的本地合成号（0.6.3 为真机注册号，字节后台丢弃
-//        未注册设备时长）、applog user_type 退回 1（真机 12）、
-//        header.custom 退回空 dict（真机为 13 键 JSON 字符串）、
-//        applog 重新带 Cookie（真机不带）。本版逐项修回：首次
-//        device_register 注册拿 device_id/install_id 持久化（每用户
-//        本机注册，不写死共用）、user_type=12、custom 全量、
-//        applog 不带 Cookie、events/mediaParams/session_id/
-//        report_count/usage_statistics 全量对齐 0.6.3 反汇编。
-// 0.6.8：汽水 device_id 16 位全链路对齐——旧合成 device_id 是
-//        19 位（100000+13 位），签名机 worker 只认 16 位、被忽略后
-//        用占位 deviceId 签名，签名绑的设备与请求 URL/applog 不一致，
-//        服务端静默丢时长。改 16 位持久值，URL device_id/iid/fp、
-//        applog device_id/install_id、签名 payload deviceId（签名机
-//        据此/URL re-init）全链路同一值；旧 19 位存量自动迁移。
-// 0.6.7：token 自动填入——登录汽水且汽水时长开关开时，内置默认
-//        token 自动填入面板/存本机，不用手动填；signer-url.txt
-//        第二行可发轮换后的新 token 覆盖（取签 401 强制刷新重试），
-//        轮换不用重构建。内置/公开 token 等于公开：签名机只签
-//        song-tab/action 两路径 + 限流，拿不到 Cookie/账号，
-//        被滥用时轮换 token 即可（旧 token 服务端保留宽限期）。
-// 0.6.6：签名机地址自动更新——固定位置 signer-url.txt 只发地址
-//        不发 token，插件启动/取签失败拉取校验（https+Pinggy 后缀）
-//        后自动填入，token 只填一次存本机。
-// 0.6.5：汽水接外部签名机——song-tab/action 发前先向签名服务取
-//        x-helios/x-medusa（URL 带 aid=386088，body 原文送签，
-//        Cookie 不出手机）；签名地址/token 在面板汽水卡下填写存
-//        NSUserDefaults，未填或取签失败整段留待补，不再无签名直发。
-// 0.6.4：汽水仍不涨修复——移植真机 0.6.3 形态（LunaPC 4.0.0、applog
-//        user/header/events 完整 envelope、/luna/pc/action play 计数），
-//        并修成功判定：played_media/pc/action 看 body status_code，
-//        非 0 不再当已发送、整段留待补重试；applog 带 user_id/device_id
-//        归属（旧 ev_type batch 无身份，服务端无法归账号累计）。
-// 0.6.0：新增酷狗音乐时长同步（grade_info 基线+增量，见酷狗段注释）
-// 0.4.8：设置胶囊检测放宽（真机 score=3 只有设置标题命中、完成与特有
-//        文本全空：标题/完成/特有文本任一强锚点 + presented 即判定），
-//        [ui] 进简易日志，watcher 启动即扫，无完成锚点时胶囊纵坐标按标题行推算
-// 0.4.7：汽水总时长没涨修复——applog 改官方 Slardar batch envelope
-//        （{ev_type:batch,list:[...]}，旧带身份 {caller,user,header,events}
-//        非官方形态）；另补真正计时长通道：结算段 played_media 回传
-//        POST /luna/pc/feed/song-tab（libresoda media_ref.rs / SodaM
-//        play_report.rs getMediaPlayed 口径，played_mills=本曲累计毫秒）
-// 0.4.1：汽水最近播放成功判定放宽（code/status_code/err_code 数值或字符串
-//        0、success 布尔），失败日志带脱敏响应前 200 字定位返回字段
-// 0.4.0：新增汽水音乐时长同步（applog + 最近播放），删汽水探针
+// 0.6.19：汽水指纹改用户自填 + 去掉签名机整条路——applog 参数对齐
+//        官方抓包后，带用户自己的真机指纹（device_id/install_id）
+//        即可独立入账官方总时长，不再需要外部签名服务。面板新增
+//        「汽水设备指纹」两栏自填（存本机），源码不再写死任何指纹；
+//        未填时汽水段留待补并明示。带签名请求（played_media /
+//        play action / mcheck / music_wall）整段删除，汽水只走
+//        applog(mcs) + 最近播放 + listen_stats 云端回读。
+//        旧待补一次性迁移：只保留从未尝试过的 duration 段，其余
+//        丢弃（已重试段 applog 可能已送达，续发有双计风险）。
+// 0.6.16：四平台云端听歌数据接入（面板云端行、60 秒节流）。
+// 0.6.14：修复汽水 audio_finish / player_metrics(finish) 漏发。
+// 0.6.0：新增酷狗音乐时长同步（grade_info 基线+增量）。
+// 0.4.0：新增汽水音乐时长同步（applog + 最近播放）。
 //
 // 目标：给 Coda 注入后实现同平台听歌时长同步：网易云 NCBL、QQ、汽水。
 //   1. swizzle -[MPNowPlayingInfoCenter setNowPlayingInfo:] 拿切歌/播放/暂停边沿；
@@ -165,7 +56,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.18";
+static NSString *const CDTVersion = @"0.6.19";
 
 // ---------------------------------------------------------------- 日志
 
@@ -562,9 +453,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (NSString *)statusSummary;
 - (void)recordStatsPlatform:(NSString *)platform seconds:(NSInteger)seconds trackKey:(NSString *)trackKey;
 - (NSDictionary *)statsForPlatform:(NSString *)platform;
-- (void)qishuiAutoFillSignerConfigWithCompletion:(void (^)(void))completion;
-- (NSString *)qishuiValidatedSignerURL:(NSString *)candidate;
-- (NSArray<NSString *> *)qishuiSignerCandidates;
+- (BOOL)qishuiFingerprintConfigured;
 // 0.6.16：云端官方听歌数据（异步、主线程回调、60 秒节流）。
 - (NSString *)cloudStatTextForKey:(NSString *)key fallback:(NSString *)fallback;
 - (void)refreshCloudStatsForce:(BOOL)force completion:(void (^)(void))completion;
@@ -585,8 +474,6 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (NSMutableArray<NSDictionary *> *)qishuiPendingSegments;
 - (NSDictionary *)sendQishuiSegment:(NSDictionary *)segment;
 - (void)enqueueQishuiSegment:(NSDictionary *)segment;
-- (void)qishuiLogMusicWallWithCredentials:(NSDictionary<NSString *, NSString *> *)credentials
-                                 deviceID:(NSString *)deviceID;
 - (void)settleKugouSegmentFinal:(BOOL)final completed:(BOOL)completed;
 - (void)flushKugouPendingSegments;
 - (NSMutableArray<NSDictionary *> *)kugouPendingSegments;
@@ -617,7 +504,7 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
                          codeOut:(NSInteger *)codeOut;
 @end
 
-// 递归在 JSON 树里找指定 key（music_wall 的 listen_duration 位置多层嵌套）。
+// 递归在 JSON 树里找指定 key（listen_duration 位置多层嵌套）。
 static id CDTFindJSONValue(id node, NSString *key, NSInteger depth) {
     if (!node || depth > 6) return nil;
     if ([node isKindOfClass:[NSDictionary class]]) {
@@ -636,13 +523,10 @@ static id CDTFindJSONValue(id node, NSString *key, NSInteger depth) {
     return nil;
 }
 
-// 0.6.13：切回 12-27 晚用 Windows 汽水 PC 4.0.0 抓包验证能涨时长的
-// 真机指纹——固定返回 device_id=3515564171222387 /
-// install_id=3515564171226483，并把旧版注册/合成缓存在 NSUserDefaults
-// 的 cdt.qishuiDeviceID / cdt.qishuiInstallID 直接覆盖掉；
-// iid=install_id、fp=device_id。
-static NSString *const CDTQishuiFixedDeviceID = @"3515564171222387";
-static NSString *const CDTQishuiFixedInstallID = @"3515564171226483";
+// 0.6.19：汽水真机指纹改用户自填——面板「汽水设备指纹」两栏存
+// cdt.qishuiUserDeviceID / cdt.qishuiUserInstallID（16 位纯数字），
+// 源码不再写死任何指纹。旧版写死值曾覆盖进 cdt.qishuiDeviceID /
+// cdt.qishuiInstallID，升级时一次性清除旧键，绝不沿用。
 
 // 0.6.16：云端时长展示文本（秒 -> X 小时 Y 分钟 / Y 分钟 / Z 秒）。
 static NSString *CDTCloudDurationText(long long seconds) {
@@ -2636,6 +2520,52 @@ static NSLock *CDTQishuiPendingLock(void) {
                                             DISPATCH_QUEUE_SERIAL);
     });
     dispatch_async(qishuiQueue, ^{
+        // 0.6.19 一次性迁移：旧版签名通道失败会整段留队重试，存量段
+        // 无法区分 applog 是否已送达；只保留从未尝试过的 duration 段
+        // （确定没发过），其余丢弃防双计/旧歌污染最近播放。顺手清
+        // 旧版写死指纹覆盖进 defaults 的旧键与签名机配置键。
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        if (![defaults boolForKey:@"cdt.qishui0619Migrated"]) {
+            [defaults setBool:YES forKey:@"cdt.qishui0619Migrated"];
+            for (NSString *key in @[@"cdt.qishuiDeviceID", @"cdt.qishuiInstallID",
+                                    @"cdt.qishuiSignerToken", @"cdt.qishuiSignerURLs",
+                                    @"cdt.qishuiSignerURL", @"cdt.qishuiSignerManualURL",
+                                    @"cdt.qishuiSignerURLFetchedAt"]) {
+                [defaults removeObjectForKey:key];
+            }
+            [CDTQishuiPendingLock() lock];
+            NSMutableArray<NSDictionary *> *old = [self qishuiPendingSegments];
+            NSMutableArray<NSDictionary *> *keptOld = [NSMutableArray array];
+            long long droppedSeconds = 0;
+            for (NSDictionary *segment in old) {
+                if ([segment[@"kind"] isEqualToString:@"duration"]
+                    && [segment[@"attemptCount"] integerValue] == 0
+                    && ![segment[@"attempted"] boolValue]) {
+                    [keptOld addObject:segment];
+                } else {
+                    droppedSeconds += [segment[@"seconds"] longLongValue];
+                }
+            }
+            if (keptOld.count != old.count) {
+                [self saveQishuiPendingSegments:keptOld];
+                CDTLog(@"[qishui] 0.6.19 待补迁移：保留 %lu 段，丢弃 %lu 段（约 %llds，防重复上报）",
+                       (unsigned long)keptOld.count,
+                       (unsigned long)(old.count - keptOld.count), droppedSeconds);
+            }
+            [CDTQishuiPendingLock() unlock];
+        }
+        if (![self qishuiFingerprintConfigured]) {
+            // 未填指纹不发送、不重试刷屏；面板填好保存后会触发补发。
+            static dispatch_once_t qishuiNoFingerprintLogOnce;
+            dispatch_once(&qishuiNoFingerprintLogOnce, ^{
+                CDTLog(@"[qishui] 未填真机指纹，汽水时长先存待补（面板「汽水设备指纹」填写后自动补报）");
+            });
+            self.lastQishuiResult = @"未填真机指纹，时长待补";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.flushingQishuiPending = NO;
+            });
+            return;
+        }
         [CDTQishuiPendingLock() lock];
         NSMutableArray<NSDictionary *> *segments = [self qishuiPendingSegments];
         long long now = (long long)NSDate.date.timeIntervalSince1970;
@@ -2723,8 +2653,7 @@ static NSLock *CDTQishuiPendingLock(void) {
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             self.flushingQishuiPending = NO;
-            // 0.6.15：退避到期自动再补发一轮，不依赖下一条播放事件；
-            // 撞在签名机地址刚发布前后失败也能 10s/30s 内自动重试并当场重签。
+            // 退避到期自动再补发一轮，不依赖下一条播放事件。
             if (retryDelay > 0) {
                 __weak typeof(self) weakSelf = self;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -2739,18 +2668,26 @@ static NSLock *CDTQishuiPendingLock(void) {
 
 #pragma mark - 汽水 applog / 最近播放（同步跑在汽水串行队列）
 
+// 用户自填指纹校验：16 位纯数字才算已填（面板保存时同口径）。
+static BOOL CDTQishuiFingerprintValueValid(NSString *value) {
+    if (value.length != 16) return NO;
+    return [value rangeOfCharacterFromSet:
+        NSCharacterSet.decimalDigitCharacterSet.invertedSet].location == NSNotFound;
+}
+
 - (NSString *)qishuiDeviceID {
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    if (![[defaults stringForKey:@"cdt.qishuiDeviceID"] isEqualToString:CDTQishuiFixedDeviceID])
-        [defaults setObject:CDTQishuiFixedDeviceID forKey:@"cdt.qishuiDeviceID"];
-    return CDTQishuiFixedDeviceID;
+    return [NSUserDefaults.standardUserDefaults
+        stringForKey:@"cdt.qishuiUserDeviceID"] ?: @"";
 }
 
 - (NSString *)qishuiInstallID {
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    if (![[defaults stringForKey:@"cdt.qishuiInstallID"] isEqualToString:CDTQishuiFixedInstallID])
-        [defaults setObject:CDTQishuiFixedInstallID forKey:@"cdt.qishuiInstallID"];
-    return CDTQishuiFixedInstallID;
+    return [NSUserDefaults.standardUserDefaults
+        stringForKey:@"cdt.qishuiUserInstallID"] ?: @"";
+}
+
+- (BOOL)qishuiFingerprintConfigured {
+    return CDTQishuiFingerprintValueValid([self qishuiDeviceID])
+        && CDTQishuiFingerprintValueValid([self qishuiInstallID]);
 }
 
 // applog session_id：每进程一个 UUID（0.6.3 口径）。
@@ -2889,7 +2826,7 @@ static NSLock *CDTQishuiPendingLock(void) {
     return [self qishuiHTTP:request timeout:20];
 }
 
-// 0.6.14：可指定超时，mcheck 试探用短超时，避免拖慢 play action。
+// 可指定超时的同步 HTTP。
 - (NSDictionary *)qishuiHTTP:(NSMutableURLRequest *)request timeout:(NSTimeInterval)timeout {
     request.HTTPShouldHandleCookies = NO;
     request.timeoutInterval = timeout;
@@ -2919,17 +2856,13 @@ static NSLock *CDTQishuiPendingLock(void) {
 }
 
 
-// 0.6.13：固定用 PC 真机指纹（已注册），不再走 device_register；
-// 调用 qishuiDeviceID / qishuiInstallID 顺手把 NSUserDefaults 旧缓存
-// 覆盖成真机指纹。device_register 端点/参数留档：log.snssdk.com/
-// service/2/device_register/?aid=386088...（0.6.10 修过 host）。
+// 0.6.19：不再走 device_register、不再有写死指纹；发送前只校验
+// 用户自填指纹是否齐全（16 位纯数字一对）。
 - (BOOL)qishuiEnsureDeviceRegistered {
-    [self qishuiDeviceID];
-    [self qishuiInstallID];
-    return YES;
+    return [self qishuiFingerprintConfigured];
 }
 
-// TT 公共 query（最近播放 0.4.2 真机已通口径，feed played_media 共用）。
+// TT 公共 query（最近播放 / listen_stats 共用）。
 - (NSString *)qishuiCommonQueryWithDeviceID:(NSString *)deviceID {
     // iid=install_id、fp=device_id（0.6.3 真机口径，注册号）。
     NSDictionary<NSString *, NSString *> *common = @{
@@ -2969,341 +2902,8 @@ static NSLock *CDTQishuiPendingLock(void) {
     return cookieHeader;
 }
 
-// 签名机配置固定发布位置：第一行地址、第二行 token（轮换时发新
-// token 覆盖内置默认，插件自动拉取，不用重构建）。发在本仓 main。
-// 多源按序兜底：GitHub API raw（避开 raw CDN 缓存）、raw CDN、
-// ghfast.top 国内免 VPN 直连代理。
-// 0.6.15：秒拉取——先取 main 最新 commit SHA（GitHub API，Accept: sha
-// 只回 40 位 SHA），再用不可变 SHA 路径的 raw / ghfast 源排最前，
-// 绕开 main 分支路径的 CDN 边缘缓存。
-static NSString *const CDTSignerCommitSHAAPI =
-    @"https://api.github.com/repos/AuqarX/coda-duration-tweak/commits/main?t=%lld";
-static NSString *const CDTSignerURLSourceRawSHA =
-    @"https://raw.githubusercontent.com/AuqarX/coda-duration-tweak/%@/signer-url.txt";
-static NSString *const CDTSignerURLSourceGhfastSHA =
-    @"https://ghfast.top/https://raw.githubusercontent.com/AuqarX/coda-duration-tweak/%@/signer-url.txt";
-static NSString *const CDTSignerURLSourceAPI =
-    @"https://api.github.com/repos/AuqarX/coda-duration-tweak/contents/signer-url.txt?ref=main&t=%lld";
-static NSString *const CDTSignerURLSourceRaw =
-    @"https://raw.githubusercontent.com/AuqarX/coda-duration-tweak/main/signer-url.txt?t=%lld";
-static NSString *const CDTSignerURLSourceGhfast =
-    @"https://ghfast.top/https://raw.githubusercontent.com/AuqarX/coda-duration-tweak/main/signer-url.txt?t=%lld";
-
-// 内置默认 token（分段拼接防随手 grep；公开仓/公开 dylib 里等于公开，
-// 只作签名机低权限门票：签名机只签两条路径+限流，无 Cookie/账号）。
-static NSString *CDTBuiltInSignerToken(void) {
-    return [NSString stringWithFormat:@"%@%@%@",
-        @"12a43d3b4a940156", @"2721cf3070447090", @"2954805fdf0cda29"];
-}
-
-// 已登录汽水判定：savedAccounts qishui 凭证含 cookie/sessionid/userid 任一。
-- (BOOL)qishuiLoggedIn {
-    NSDictionary<NSString *, NSString *> *cred = [self credentialsForProvider:@"qishui"];
-    return cred[@"cookie"].length || cred[@"sessionid"].length || cred[@"userid"].length;
-}
-
-// 登录汽水 + 汽水开关开时自动填 token（面板/取签共用）：配置拉不到
-// 时用内置默认填入存本机。返回是否新填入。
-- (BOOL)qishuiFillBuiltInTokenIfNeeded {
-    if (!CDTQishuiSyncEnabled() || ![self qishuiLoggedIn]) return NO;
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    if ([defaults stringForKey:@"cdt.qishuiSignerToken"].length) return NO;
-    [defaults setObject:CDTBuiltInSignerToken() forKey:@"cdt.qishuiSignerToken"];
-    CDTLog(@"[qishui] 签名机 token 已自动填入");
-    return YES;
-}
-
-// 0.6.17：签名机地址统一校验（https、白名单后缀、无 user/pass/port/
-// path、长度上限），合法返回规范化 https://host，否则 nil。
-- (NSString *)qishuiValidatedSignerURL:(NSString *)candidate {
-    NSString *trimmed = [candidate ?: @""
-        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (!trimmed.length || trimmed.length > 128) return nil;
-    NSURL *url = [NSURL URLWithString:trimmed];
-    NSString *host = url.host.lowercaseString ?: @"";
-    BOOL hostOK = [host hasSuffix:@".serveousercontent.com"]
-        || [host hasSuffix:@".app.lhr.life"]
-        || [host hasSuffix:@".run.pinggy-free.link"]
-        || [host hasSuffix:@".pinggy.link"];
-    if (![url.scheme.lowercaseString isEqualToString:@"https"] || !hostOK
-        || url.user.length || url.password.length || url.port
-        || (url.path.length && ![url.path isEqualToString:@"/"]))
-        return nil;
-    return [NSString stringWithFormat:@"https://%@", host];
-}
-
-// 0.6.17：取签候选按序 = 发布列表（lhr 主、Pinggy 备）+ 手动地址兜底
-// + 旧版单地址存量（升级迁移，防手动值丢失），去重保序。
-- (NSArray<NSString *> *)qishuiSignerCandidates {
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
-    id stored = [defaults objectForKey:@"cdt.qishuiSignerURLs"];
-    if ([stored isKindOfClass:[NSArray class]]) {
-        for (id item in (NSArray *)stored) {
-            if (![item isKindOfClass:[NSString class]]) continue;
-            NSString *clean = [self qishuiValidatedSignerURL:item];
-            if (clean && ![candidates containsObject:clean])
-                [candidates addObject:clean];
-        }
-    }
-    for (NSString *key in @[@"cdt.qishuiSignerManualURL", @"cdt.qishuiSignerURL"]) {
-        NSString *clean = [self qishuiValidatedSignerURL:
-            [defaults stringForKey:key] ?: @""];
-        if (clean && ![candidates containsObject:clean])
-            [candidates addObject:clean];
-    }
-    return candidates;
-}
-
-// 拉最新签名机地址+token 并校验后填入（节流 10 分钟，force 跳过）。
-// 地址校验：https、Pinggy 后缀、无 user/pass/端口/路径、长度上限，
-// 防地址源被篡改把 token 发给假签名机。token 只在已登录汽水且
-// 开关开时自动填入；overwriteToken=YES（取签 401/失败轮换重试）
-// 时覆盖旧 token，否则只填空缺、保留手动填的值。返回是否变化。
-- (BOOL)qishuiRefreshSignerConfigForce:(BOOL)force overwriteToken:(BOOL)overwriteToken {
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-    if (!force && now - [defaults doubleForKey:@"cdt.qishuiSignerURLFetchedAt"] < 600)
-        return [self qishuiFillBuiltInTokenIfNeeded];
-    [defaults setDouble:now forKey:@"cdt.qishuiSignerURLFetchedAt"];
-    // 多源按序尝试，直到拿到 HTTP 200 且地址通过 hostOK 校验为止。
-    // 防缓存参数：raw CDN 缓存约 5 分钟，隧道轮换后不带参数会拉到旧地址；
-    // GitHub API 源带 Accept: raw 与 no-cache 头，更直接绕开 CDN 缓存。
-    // 0.6.15：先取 main 最新 commit SHA（Accept: sha，no-cache，12s 超时，
-    // 校验去空白后为 40 位十六进制），把不可变 SHA 路径的 raw / ghfast 源
-    // 排最前；取 SHA 失败或非法则跳过，仅用原有 main 分支多源兜底。
-    NSString *commitSHA = @"";
-    NSURL *shaURL = [NSURL URLWithString:[NSString stringWithFormat:
-        CDTSignerCommitSHAAPI, (long long)now]];
-    if (shaURL) {
-        NSMutableURLRequest *shaReq = [NSMutableURLRequest requestWithURL:shaURL
-            cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:12];
-        [shaReq setValue:@"application/vnd.github.sha" forHTTPHeaderField:@"Accept"];
-        [shaReq setValue:@"no-cache" forHTTPHeaderField:@"Cache-Control"];
-        [shaReq setValue:@"CodaDurationTweak" forHTTPHeaderField:@"User-Agent"];
-        NSDictionary *shaResponse = [self qishuiHTTP:shaReq timeout:12];
-        NSData *shaData = shaResponse[@"data"];
-        if (!shaResponse[@"error"] && [shaResponse[@"status"] integerValue] == 200
-            && shaData.length && shaData.length <= 128) {
-            NSString *shaText = [[[NSString alloc] initWithData:shaData
-                encoding:NSUTF8StringEncoding] ?: @""
-                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            NSCharacterSet *shaBad = [NSCharacterSet characterSetWithCharactersInString:
-                @"0123456789abcdefABCDEF"].invertedSet;
-            BOOL shaOK = shaText.length == 40
-                && [shaText rangeOfCharacterFromSet:shaBad].location == NSNotFound;
-            if (shaOK) commitSHA = shaText.lowercaseString;
-        }
-    }
-    NSMutableArray<NSString *> *sources = [NSMutableArray array];
-    if (commitSHA.length) {
-        [sources addObject:[NSString stringWithFormat:CDTSignerURLSourceRawSHA, commitSHA]];
-        [sources addObject:[NSString stringWithFormat:CDTSignerURLSourceGhfastSHA, commitSHA]];
-    }
-    [sources addObjectsFromArray:@[
-        [NSString stringWithFormat:CDTSignerURLSourceAPI, (long long)now],
-        [NSString stringWithFormat:CDTSignerURLSourceRaw, (long long)now],
-        [NSString stringWithFormat:CDTSignerURLSourceGhfast, (long long)now],
-    ]];
-    NSArray<NSString *> *signerURLs = nil;
-    NSArray<NSString *> *fields = nil;
-    for (NSUInteger i = 0; i < sources.count; i++) {
-        NSURL *sourceURL = [NSURL URLWithString:sources[i]];
-        if (!sourceURL) continue;
-        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:sourceURL
-            cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:20];
-        [req setValue:@"no-cache" forHTTPHeaderField:@"Cache-Control"];
-        [req setValue:@"CodaDurationTweak" forHTTPHeaderField:@"User-Agent"];
-        if ([sourceURL.host.lowercaseString isEqualToString:@"api.github.com"]) {
-            [req setValue:@"application/vnd.github.raw+json" forHTTPHeaderField:@"Accept"];
-        }
-        NSDictionary *response = [self qishuiHTTP:req];
-        NSData *data = response[@"data"];
-        if (response[@"error"] || [response[@"status"] integerValue] != 200
-            || !data.length || data.length > 1024)
-            continue;
-        // 同一套安全校验对 SHA 源与 main 兜底源一视同仁（https、Pinggy
-        // 后缀、无 user/pass/port/path、长度、token 字符集与长度）。
-        NSString *text = [[NSString alloc] initWithData:data
-                                               encoding:NSUTF8StringEncoding] ?: @"";
-        NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:
-            NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        NSMutableArray<NSString *> *parsed = [NSMutableArray array];
-        for (NSString *line in lines) if (line.length) [parsed addObject:line];
-        // 0.6.17：多行解析——逐行校验收集地址（保序去重），非地址行
-        // 留作 token 候选；至少一条合法地址才接受该源。
-        NSMutableArray<NSString *> *urls = [NSMutableArray array];
-        for (NSString *line in parsed) {
-            NSString *clean = [self qishuiValidatedSignerURL:line];
-            if (clean && ![urls containsObject:clean]) [urls addObject:clean];
-        }
-        if (!urls.count) continue;
-        signerURLs = urls;
-        fields = parsed;
-        break;
-    }
-    if (!fields) {
-        CDTLog(@"[qishui] 拉取签名机配置失败");
-        return [self qishuiFillBuiltInTokenIfNeeded];
-    }
-    BOOL changed = NO;
-    // 升级迁移：旧单地址不在新列表且无手动值时，先存为手动兜底再覆盖
-    // 兼容键，防用户手动填的可达地址被自动更新冲掉。
-    NSString *legacy = [self qishuiValidatedSignerURL:
-        [defaults stringForKey:@"cdt.qishuiSignerURL"] ?: @""];
-    if (legacy && ![signerURLs containsObject:legacy]
-        && ![defaults stringForKey:@"cdt.qishuiSignerManualURL"].length)
-        [defaults setObject:legacy forKey:@"cdt.qishuiSignerManualURL"];
-    NSArray *oldURLs = [defaults objectForKey:@"cdt.qishuiSignerURLs"];
-    if (![signerURLs isEqual:oldURLs]) {
-        [defaults setObject:signerURLs forKey:@"cdt.qishuiSignerURLs"];
-        [defaults setObject:signerURLs.firstObject ?: @""
-                     forKey:@"cdt.qishuiSignerURL"];
-        CDTLog(@"[qishui] 签名机地址已自动更新（%lu 条）",
-               (unsigned long)signerURLs.count);
-        changed = YES;
-    }
-    NSString *remoteToken = @"";
-    for (NSString *line in fields) {
-        if (![self qishuiValidatedSignerURL:line]) { remoteToken = line; break; }
-    }
-    NSCharacterSet *tokenBad = [NSCharacterSet characterSetWithCharactersInString:
-        @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"].invertedSet;
-    BOOL tokenOK = remoteToken.length >= 16 && remoteToken.length <= 128
-        && [remoteToken rangeOfCharacterFromSet:tokenBad].location == NSNotFound;
-    if (tokenOK && CDTQishuiSyncEnabled() && [self qishuiLoggedIn]) {
-        NSString *oldToken = [defaults stringForKey:@"cdt.qishuiSignerToken"] ?: @"";
-        if (![remoteToken isEqualToString:oldToken]
-            && (overwriteToken || !oldToken.length)) {
-            [defaults setObject:remoteToken forKey:@"cdt.qishuiSignerToken"];
-            CDTLog(@"[qishui] 签名机 token 已自动填入");
-            changed = YES;
-        }
-    }
-    if ([self qishuiFillBuiltInTokenIfNeeded]) changed = YES;
-    return changed;
-}
-
-// 面板/开关触发：后台拉配置自动填地址+token，完成回主线程刷新面板。
-- (void)qishuiAutoFillSignerConfigWithCompletion:(void (^)(void))completion {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        [self qishuiRefreshSignerConfigForce:YES overwriteToken:NO];
-        if (completion) dispatch_async(dispatch_get_main_queue(), completion);
-    });
-}
-
-// 外部签名机（云电脑 Wine+bdms）：只送 {url,ua,body}，Cookie 不出手机。
-// 地址/token 自动拉取填入（登录汽水+开关开）；失败返回 NO 留待补。
-// 0.6.14：allowRefresh=NO 用于非关键试探请求（mcheck）：取签失败不刷新
-// 配置、不覆盖 token、不刷「留待补」日志，避免干扰主链路。
-- (BOOL)qishuiApplySignatureToRequest:(NSMutableURLRequest *)request
-                             bodyData:(NSData *)bodyData
-                         allowRefresh:(BOOL)allowRefresh
-                              retried:(BOOL)retried
-                           logFailure:(BOOL)logFailure {
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSArray<NSString *> *candidates = [self qishuiSignerCandidates];
-    NSString *token = [defaults stringForKey:@"cdt.qishuiSignerToken"] ?: @"";
-    if ((!token.length || !candidates.count) && !retried && allowRefresh) {
-        // 登录汽水+开关开时自动填 token/地址，再重试一次。
-        [self qishuiRefreshSignerConfigForce:YES overwriteToken:NO];
-        return [self qishuiApplySignatureToRequest:request bodyData:bodyData
-                                     allowRefresh:allowRefresh retried:YES logFailure:logFailure];
-    }
-    if (!token.length) {
-        if (logFailure) CDTLog(@"[qishui] 签名机 token 未自动填入（未登录汽水或开关关），留待补");
-        return NO;
-    }
-    if (!candidates.count) {
-        if (logFailure) CDTLog(@"[qishui] 签名机地址未取到，留待补");
-        return NO;
-    }
-    NSString *body = [[NSString alloc] initWithData:bodyData
-                                           encoding:NSUTF8StringEncoding] ?: @"";
-    // deviceId 与 URL device_id 同一 16 位值，签名机据此 re-init bdms，
-    // 签名绑的设备与请求/applog 一致（旧 19 位被 worker 忽略用占位）。
-    NSDictionary *payload = @{
-        @"url": request.URL.absoluteString ?: @"",
-        @"ua": [request valueForHTTPHeaderField:@"User-Agent"] ?: @"",
-        @"body": body,
-        @"deviceId": [self qishuiDeviceID],
-    };
-    NSData *payloadData = [NSJSONSerialization dataWithJSONObject:payload
-                                                          options:0 error:nil];
-    if (!payloadData) return NO;
-    // 0.6.17：候选地址按序逐个尝试（lhr 主、Pinggy 备、手动兜底），
-    // 单个失败切下一个；全部失败才强制拉新配置重试一轮。
-    NSDictionary *headers = nil;
-    NSInteger lastStatus = 0;
-    for (NSString *base in candidates) {
-        NSMutableURLRequest *signRequest = [NSMutableURLRequest requestWithURL:
-            [NSURL URLWithString:[base stringByAppendingString:@"/sign"]]];
-        signRequest.HTTPMethod = @"POST";
-        [signRequest setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        [signRequest setValue:token forHTTPHeaderField:@"x-signer-token"];
-        signRequest.HTTPBody = payloadData;
-        // lhr 免费档限速延迟可达十余秒，主链路给 25 秒；试探请求 10 秒。
-        NSDictionary *response = [self qishuiHTTP:signRequest
-                                          timeout:allowRefresh ? 25 : 10];
-        lastStatus = [response[@"status"] integerValue];
-        id parsed = response[@"data"]
-            ? [NSJSONSerialization JSONObjectWithData:response[@"data"] options:0 error:nil]
-            : nil;
-        NSDictionary *candidateHeaders = [parsed isKindOfClass:[NSDictionary class]]
-            ? parsed[@"headers"] : nil;
-        if (!response[@"error"] && lastStatus == 200
-            && [candidateHeaders isKindOfClass:[NSDictionary class]]
-            && [candidateHeaders[@"X-Helios"] length]
-            && [candidateHeaders[@"X-Medusa"] length]) {
-            headers = candidateHeaders;
-            break;
-        }
-    }
-    if (!headers) {
-        if (logFailure) CDTLog(@"[qishui] 取签名失败 HTTP %ld（%lu 个地址均失败），留待补",
-                               (long)lastStatus, (unsigned long)candidates.count);
-        if (allowRefresh && !retried
-            && [self qishuiRefreshSignerConfigForce:YES overwriteToken:YES])
-            return [self qishuiApplySignatureToRequest:request bodyData:bodyData
-                                         allowRefresh:allowRefresh retried:YES logFailure:logFailure];
-        return NO;
-    }
-    for (NSString *name in headers) {
-        if ([name isKindOfClass:[NSString class]]
-            && [headers[name] isKindOfClass:[NSString class]])
-            [request setValue:headers[name] forHTTPHeaderField:name];
-    }
-    // 0.6.13：签名长度每次请求都一样，同一种形态每进程只记一行，避免刷屏。
-    NSString *signatureShape = [NSString stringWithFormat:@"%lu/%lu/%lu",
-        (unsigned long)[headers[@"X-Helios"] length],
-        (unsigned long)[headers[@"X-Medusa"] length],
-        (unsigned long)[self qishuiDeviceID].length];
-    static NSMutableSet<NSString *> *seenSignatureShapes = nil;
-    static dispatch_once_t shapeOnce;
-    dispatch_once(&shapeOnce, ^{ seenSignatureShapes = [NSMutableSet set]; });
-    if (![seenSignatureShapes containsObject:signatureShape] && seenSignatureShapes.count < 8) {
-        [seenSignatureShapes addObject:signatureShape];
-        CDTLog(@"[qishui] 已取签名 helios=%lu medusa=%lu device_id=%lu位",
-               (unsigned long)[headers[@"X-Helios"] length],
-               (unsigned long)[headers[@"X-Medusa"] length],
-               (unsigned long)[self qishuiDeviceID].length);
-    }
-    return YES;
-}
-
-- (BOOL)qishuiApplySignatureToRequest:(NSMutableURLRequest *)request
-                             bodyData:(NSData *)bodyData {
-    return [self qishuiApplySignatureToRequest:request bodyData:bodyData
-                                  allowRefresh:YES retried:NO logFailure:YES];
-}
-
-- (BOOL)qishuiApplySignatureToRequest:(NSMutableURLRequest *)request
-                             bodyData:(NSData *)bodyData
-                             retried:(BOOL)retried {
-    return [self qishuiApplySignatureToRequest:request bodyData:bodyData
-                                  allowRefresh:YES retried:retried logFailure:YES];
-}
-
+// X-SS-STUB：body 的 MD5 大写十六进制（applog / 最近播放 /
+// listen_stats 都带，与动态签名无关）。
 - (void)qishuiApplyStubToRequest:(NSMutableURLRequest *)request bodyData:(NSData *)bodyData {
     unsigned char digest[CC_MD5_DIGEST_LENGTH];
     CC_MD5(bodyData.bytes, (CC_LONG)bodyData.length, digest);
@@ -3329,244 +2929,6 @@ static NSString *CDTBuiltInSignerToken(void) {
     return body;
 }
 
-// 真正计时长通道（0.4.7）：官方 getMediaPlayed 把最近播过曲目连实际
-// 播放毫秒 played_mills 随推荐流请求回传，服务端据此累计总时长
-// （libresoda media_ref.rs 明示；applog 只是埋点）。无 PC 签名器时
-// libresoda 同样无签名直发，本机照最近播放已通口径发；成功与否看
-// 回包 status_code，日志单独记，不拖累 applog 段结果。
-- (BOOL)sendQishuiPlayedMediaForSegment:(NSDictionary *)segment
-                            credentials:(NSDictionary<NSString *, NSString *> *)credentials
-                               deviceID:(NSString *)deviceID {
-    NSInteger cumulative = [segment[@"cumulativeSeconds"] integerValue];
-    if (cumulative <= 0) cumulative = [segment[@"seconds"] integerValue];
-    if (cumulative <= 0) return NO;
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSInteger feedCount = [defaults integerForKey:@"cdt.qishuiFeedCount"] + 1;
-    [defaults setInteger:feedCount forKey:@"cdt.qishuiFeedCount"];
-    NSDictionary *body = @{
-        @"played_media": @[@{
-            @"media_id": segment[@"trackID"] ?: @"",
-            @"type": @"track", @"media_type": @"track",
-            @"duration": @([segment[@"duration"] integerValue]),
-            @"played_mills": @(cumulative * 1000),
-        }],
-        @"is_first_request": @NO,
-        @"is_did_first_request": @NO,
-        @"feed_counts": @{@"mix_session_count": @(feedCount)},
-    };
-    NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-    if (!bodyData) return NO;
-    NSString *url = [NSString stringWithFormat:
-        @"https://api.qishui.com/luna/pc/feed/song-tab?%@",
-        [self qishuiCommonQueryWithDeviceID:deviceID]];
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
-        [NSURL URLWithString:url]];
-    request.HTTPMethod = @"POST";
-    [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
-    [request setValue:@"LunaPC/4.0.0(604844871)" forHTTPHeaderField:@"User-Agent"];
-    [request setValue:@"foreground" forHTTPHeaderField:@"x-luna-background-type"];
-    [request setValue:@"0" forHTTPHeaderField:@"x-luna-is-background-req"];
-    [request setValue:@"1" forHTTPHeaderField:@"x-luna-is-local-user"];
-    [self qishuiApplyStubToRequest:request bodyData:bodyData];
-    if (![self qishuiApplySignatureToRequest:request bodyData:bodyData]) return NO;
-    NSString *cookieHeader = [self qishuiCookieHeaderWithCredentials:credentials];
-    if (cookieHeader.length) [request setValue:cookieHeader forHTTPHeaderField:@"Cookie"];
-    request.HTTPBody = bodyData;
-    NSDictionary *response = [self qishuiHTTP:request];
-    NSInteger status = [response[@"status"] integerValue];
-    NSString *summary = [self qishuiSanitizedBodySummary:response[@"data"]];
-    BOOL ok = !response[@"error"] && status >= 200 && status < 300;
-    if (ok && [response[@"data"] length]) {
-        id parsed = [NSJSONSerialization JSONObjectWithData:response[@"data"]
-                                                      options:0 error:nil];
-        if ([parsed isKindOfClass:[NSDictionary class]]) {
-            NSDictionary *dict = (NSDictionary *)parsed;
-            for (NSString *key in @[@"status_code", @"code", @"err_code"]) {
-                id value = dict[key];
-                if ([value isKindOfClass:[NSNumber class]]
-                    || [value isKindOfClass:[NSString class]]) {
-                    if ([value integerValue] != 0) ok = NO;
-                }
-            }
-        }
-    }
-    if (ok) {
-        CDTLog(@"[qishui] played_media 已回传 trackID=%@ played_mills=%ld HTTP %ld",
-               segment[@"trackID"], (long)(cumulative * 1000), (long)status);
-    } else {
-        CDTLog(@"[qishui] played_media 回传被拒 trackID=%@ played_mills=%ld HTTP %ld body=%@",
-               segment[@"trackID"], (long)(cumulative * 1000), (long)status, summary);
-    }
-    return ok;
-}
-
-// 0.6.14：开播前 mcheck 试探（PC 4.0.0 抓包 Entry 50/103，在 play action
-// 之前）。非阻塞容错：取签失败 / 签名机拒签 / HTTP 非 2xx / 网络错都只记
-// 一条简短日志并跳过，返回值 void，绝不影响 start 段 mcs、最近播放与
-// play action。
-- (void)qishuiTryMcheckForSegment:(NSDictionary *)segment
-                      credentials:(NSDictionary<NSString *, NSString *> *)credentials
-                         deviceID:(NSString *)deviceID {
-    if (!CDTQishuiSyncEnabled()) return;
-    NSString *trackID = segment[@"trackID"];
-    if (!trackID.length) return;
-    NSInteger durationSec = [segment[@"duration"] integerValue];
-    NSDictionary *body = @{
-        @"media_list": @[@{
-            @"type": @"track",
-            @"id": trackID,
-            @"play_count": @{@"600": @0, @"3600": @0, @"86400": @0},
-            @"attr": @{@"duration": @(MAX(0, durationSec) * 1000)},
-        }],
-        @"scene": @1,
-        @"scene_name": @"track_reco",
-        @"queue_type": @"daily_mix",
-    };
-    NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-    if (!bodyData) return;
-    NSString *url = [NSString stringWithFormat:
-        @"https://api.qishui.com/luna/pc/mcheck?%@",
-        [self qishuiCommonQueryWithDeviceID:deviceID]];
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
-        [NSURL URLWithString:url]];
-    request.HTTPMethod = @"POST";
-    [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
-    [request setValue:@"LunaPC/4.0.0(604844871)" forHTTPHeaderField:@"User-Agent"];
-    [request setValue:@"foreground" forHTTPHeaderField:@"x-luna-background-type"];
-    [request setValue:@"0" forHTTPHeaderField:@"x-luna-is-background-req"];
-    [request setValue:@"1" forHTTPHeaderField:@"x-luna-is-local-user"];
-    [self qishuiApplyStubToRequest:request bodyData:bodyData];
-    if (![self qishuiApplySignatureToRequest:request bodyData:bodyData
-                                allowRefresh:NO retried:NO logFailure:NO]) {
-        CDTLog(@"[qishui] mcheck 跳过 trackID=%@（未取到签名）", trackID);
-        return;
-    }
-    NSString *cookieHeader = [self qishuiCookieHeaderWithCredentials:credentials];
-    if (cookieHeader.length) [request setValue:cookieHeader forHTTPHeaderField:@"Cookie"];
-    request.HTTPBody = bodyData;
-    NSDictionary *response = [self qishuiHTTP:request timeout:8];
-    NSInteger status = [response[@"status"] integerValue];
-    BOOL ok = !response[@"error"] && status >= 200 && status < 300;
-    if (ok) {
-        CDTLog(@"[qishui] mcheck trackID=%@ HTTP %ld", trackID, (long)status);
-    } else {
-        CDTLog(@"[qishui] mcheck 跳过 trackID=%@ HTTP %ld%@", trackID, (long)status,
-               response[@"error"] ? [NSString stringWithFormat:@" err=%@", response[@"error"]] : @"");
-    }
-}
-
-// 播放计数通道（0.6.3 真机形态）：开播发 /luna/pc/action play，
-// 服务端先有 play 记录，applog 时长才有归属曲目可累计。
-- (BOOL)sendQishuiPlayActionForSegment:(NSDictionary *)segment
-                           credentials:(NSDictionary<NSString *, NSString *> *)credentials
-                              deviceID:(NSString *)deviceID {
-    // 0.6.3 真机平铺字段（无 feed 嵌套 dict）。
-    NSDictionary *body = @{@"actions": @[@{
-        @"action_type": @"play", @"item_type": @"track",
-        @"item_id": segment[@"trackID"] ?: @"",
-        @"scene_name": @"track_reco", @"queue_type": @"daily_mix",
-        @"sub_queue_type": @"",
-        @"is_collected": @NO, @"need_report_feed": @NO,
-        @"feed_request_id": @"", @"is_listen_video": @NO,
-    }]};
-    NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-    if (!bodyData) return NO;
-    NSString *url = [NSString stringWithFormat:
-        @"https://api.qishui.com/luna/pc/action?%@",
-        [self qishuiCommonQueryWithDeviceID:deviceID]];
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
-        [NSURL URLWithString:url]];
-    request.HTTPMethod = @"POST";
-    [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
-    [request setValue:@"LunaPC/4.0.0(604844871)" forHTTPHeaderField:@"User-Agent"];
-    [self qishuiApplyStubToRequest:request bodyData:bodyData];
-    if (![self qishuiApplySignatureToRequest:request bodyData:bodyData]) return NO;
-    NSString *cookieHeader = [self qishuiCookieHeaderWithCredentials:credentials];
-    if (cookieHeader.length) [request setValue:cookieHeader forHTTPHeaderField:@"Cookie"];
-    request.HTTPBody = bodyData;
-    NSDictionary *response = [self qishuiHTTP:request];
-    NSInteger status = [response[@"status"] integerValue];
-    BOOL ok = !response[@"error"] && status >= 200 && status < 300;
-    if (ok && [response[@"data"] length]) {
-        id parsed = [NSJSONSerialization JSONObjectWithData:response[@"data"]
-                                                      options:0 error:nil];
-        if ([parsed isKindOfClass:[NSDictionary class]]) {
-            NSDictionary *dict = (NSDictionary *)parsed;
-            for (NSString *key in @[@"status_code", @"code", @"err_code"]) {
-                id value = dict[key];
-                if (([value isKindOfClass:[NSNumber class]]
-                     || [value isKindOfClass:[NSString class]])
-                    && [value integerValue] != 0) ok = NO;
-            }
-        }
-    }
-    if (ok) {
-        CDTLog(@"[qishui] play action trackID=%@ HTTP %ld 已接受",
-               segment[@"trackID"], (long)status);
-    } else {
-        CDTLog(@"[qishui] play action trackID=%@ HTTP %ld 被拒 body=%@",
-               segment[@"trackID"], (long)status,
-               [self qishuiSanitizedBodySummary:response[@"data"]]);
-    }
-    return ok;
-}
-
-// 0.6.13 诊断：/luna/me/music_wall 拉汽水官方总时长（listen_duration:
-// total_duration 总时长 / week_duration 周时长），直接打进日志方便看
-// 官方数字涨没涨。300 秒节流（开机后首次汽水同步或后台定时刷一次）。
-// 签名机只签 song-tab/action：取签失败也照发（带 Cookie）并在日志
-// 标明 signed=0，不阻断诊断。
-- (void)qishuiLogMusicWallWithCredentials:(NSDictionary<NSString *, NSString *> *)credentials
-                                 deviceID:(NSString *)deviceID {
-    if (!CDTQishuiSyncEnabled()) return;
-    static NSTimeInterval lastMusicWallAt = 0;
-    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-    if (now - lastMusicWallAt < 300) return;
-    lastMusicWallAt = now;
-    NSDictionary *body = @{
-        @"ab_param": @"", @"recent_rankings_version": @"", @"schema_extra": @"",
-    };
-    NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-    if (!bodyData) return;
-    NSString *url = [NSString stringWithFormat:
-        @"https://api.qishui.com/luna/me/music_wall?%@",
-        [self qishuiCommonQueryWithDeviceID:deviceID]];
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
-        [NSURL URLWithString:url]];
-    request.HTTPMethod = @"POST";
-    [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
-    [request setValue:@"LunaPC/4.0.0(604844871)" forHTTPHeaderField:@"User-Agent"];
-    [self qishuiApplyStubToRequest:request bodyData:bodyData];
-    BOOL signedOK = [self qishuiApplySignatureToRequest:request bodyData:bodyData];
-    NSString *cookieHeader = [self qishuiCookieHeaderWithCredentials:credentials];
-    if (cookieHeader.length) [request setValue:cookieHeader forHTTPHeaderField:@"Cookie"];
-    request.HTTPBody = bodyData;
-    NSDictionary *response = [self qishuiHTTP:request];
-    NSInteger status = [response[@"status"] integerValue];
-    NSData *data = response[@"data"];
-    id parsed = data.length
-        ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-    id listen = CDTFindJSONValue(parsed, @"listen_duration", 0);
-    id total = listen ? CDTFindJSONValue(listen, @"total_duration", 0) : nil;
-    id week = listen ? CDTFindJSONValue(listen, @"week_duration", 0) : nil;
-    if (!total && listen && ![listen isKindOfClass:[NSDictionary class]]
-        && ![listen isKindOfClass:[NSArray class]]) {
-        total = listen;
-    }
-    if (total || week) {
-        CDTLog(@"[qishui] music_wall HTTP %ld signed=%d total_duration=%@ week_duration=%@ body=%@",
-               (long)status, signedOK ? 1 : 0, total ?: @"?", week ?: @"?",
-               [self qishuiSanitizedBodySummary:data]);
-    } else {
-        CDTLog(@"[qishui] music_wall HTTP %ld signed=%d body=%@",
-               (long)status, signedOK ? 1 : 0,
-               [self qishuiSanitizedBodySummary:data]);
-    }
-}
-
-// 发送一段：outcome 0=已发送 1=发送前失败留队 2=终局丢弃。
-// applog 用官方 Slardar batch envelope；最近播放只在开播段写，
-// 失败不拖累 applog 结果，日志单独记。
 - (NSDictionary *)sendQishuiSegment:(NSDictionary *)segment {
     NSDictionary<NSString *, NSString *> *credentials =
         [self credentialsForProvider:@"qishui"];
@@ -3576,7 +2938,7 @@ static NSString *CDTBuiltInSignerToken(void) {
         return @{@"outcome": @1, @"reason": @"汽水凭证不可用（未登录）"};
     }
     if (![self qishuiEnsureDeviceRegistered]) {
-        return @{@"outcome": @1, @"reason": @"汽水 device_register 未成功"};
+        return @{@"outcome": @1, @"reason": @"未填真机指纹，时长待补"};
     }
     NSString *deviceID = [self qishuiDeviceID];
     // 0.6.13 诊断：每进程首段打印一行无敏身份检查（只打位数，不打具体值）。
@@ -3589,8 +2951,6 @@ static NSString *CDTBuiltInSignerToken(void) {
                (unsigned long)userID.length, numeric ? 1 : 0,
                (unsigned long)deviceID.length);
     });
-    // 0.6.13 诊断：顺带拉官方总时长进日志（内部 300 秒节流）。
-    [self qishuiLogMusicWallWithCredentials:credentials deviceID:deviceID];
     // 0.4.7：官方 Slardar batch envelope（libresoda applog_body）：
     // {ev_type:batch,list:[events]}。旧 {caller,user,header,events}
     // 带身份形态非官方 MCS 形态（libresoda legacy_applog_body 仅留调试），
@@ -3731,23 +3091,6 @@ static NSString *CDTBuiltInSignerToken(void) {
                recentOK ? @"已写入" : @"写入失败", segment[@"trackID"],
                recentOK ? @"" : [NSString stringWithFormat:@" HTTP %ld body=%@",
                                    (long)recentStatus, responseBody]);
-    }
-    if ([segment[@"kind"] isEqualToString:@"start"]) {
-        [self qishuiTryMcheckForSegment:segment credentials:credentials deviceID:deviceID];
-        BOOL actionOK = [self sendQishuiPlayActionForSegment:segment
-                                                 credentials:credentials
-                                                    deviceID:deviceID];
-        if (!actionOK) return @{@"outcome": @1, @"reason": @"play action 未成功（签名/服务端），留待补"};
-    }
-    // 结算段另走 played_media 回传；body 非 0 判被拒、整段留待补，
-    // 不再 HTTP 200 就当已发送（旧判定掩盖服务端拒绝）。
-    // 0.6.14：增量 <=0 的 finish 补发只发 mcs，不重复加 played_media/每日时长。
-    if ([segment[@"kind"] isEqualToString:@"duration"]
-        && [segment[@"seconds"] integerValue] > 0) {
-        BOOL ok = [self sendQishuiPlayedMediaForSegment:segment
-                                            credentials:credentials
-                                               deviceID:deviceID];
-        if (!ok) return @{@"outcome": @1, @"reason": @"played_media 被服务端拒绝，留待补"};
     }
     return @{@"outcome": @0, @"reason": @""};
 }
@@ -4500,7 +3843,11 @@ static NSNumber *CDTQQCloudListenTimeSec(NSDictionary *data) {
         CDTLog(@"[qishui] cloud_stat 未登录（无 Cookie）");
         return;
     }
-    [self qishuiEnsureDeviceRegistered];
+    if (![self qishuiFingerprintConfigured]) {
+        [self storeCloudStatText:[prefix stringByAppendingString:@"未填真机指纹"] forKey:@"qishui"];
+        CDTLog(@"[qishui] cloud_stat 未填真机指纹，跳过回读");
+        return;
+    }
     NSString *deviceID = [self qishuiDeviceID];
     NSData *bodyData = [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
     NSString *url = [NSString stringWithFormat:@"https://api.qishui.com/luna/me/listen_stats?%@",
@@ -4510,8 +3857,6 @@ static NSNumber *CDTQQCloudListenTimeSec(NSDictionary *data) {
     [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
     [request setValue:@"LunaPC/4.0.0(604844871)" forHTTPHeaderField:@"User-Agent"];
     [self qishuiApplyStubToRequest:request bodyData:bodyData];
-    BOOL signedOK = [self qishuiApplySignatureToRequest:request bodyData:bodyData
-                                           allowRefresh:NO retried:NO logFailure:NO];
     if (cookieHeader.length) [request setValue:cookieHeader forHTTPHeaderField:@"Cookie"];
     request.HTTPBody = bodyData;
     NSDictionary *response = [self qishuiHTTP:request timeout:15];
@@ -4527,8 +3872,8 @@ static NSNumber *CDTQQCloudListenTimeSec(NSDictionary *data) {
     }
     if (code == 1000016 || code == 1000001 || status == 401) {
         [self storeCloudStatText:[prefix stringByAppendingString:@"未登录"] forKey:@"qishui"];
-        CDTLog(@"[qishui] cloud_stat HTTP %ld code=%ld signed=%d 登录失效",
-               (long)status, (long)code, signedOK ? 1 : 0);
+        CDTLog(@"[qishui] cloud_stat HTTP %ld code=%ld 登录失效",
+               (long)status, (long)code);
         return;
     }
     NSDictionary *mine = [root[@"my_listen_duration"] isKindOfClass:[NSDictionary class]]
@@ -4561,13 +3906,13 @@ static NSNumber *CDTQQCloudListenTimeSec(NSDictionary *data) {
                       CDTCloudDurationText(totalSec.longLongValue)];
         }
         [self storeCloudStatText:[prefix stringByAppendingString:detail] forKey:@"qishui"];
-        CDTLog(@"[qishui] cloud_stat HTTP %ld code=%ld signed=%d week=%@ total=%@",
-               (long)status, (long)code, signedOK ? 1 : 0,
+        CDTLog(@"[qishui] cloud_stat HTTP %ld code=%ld week=%@ total=%@",
+               (long)status, (long)code,
                weekSec ?: @"?", totalSec ?: @"?");
     } else {
         [self storeCloudStatText:[prefix stringByAppendingString:@"—（获取失败）"] forKey:@"qishui"];
-        CDTLog(@"[qishui] cloud_stat HTTP %ld code=%ld signed=%d 无 listen_duration body=%@",
-               (long)status, (long)code, signedOK ? 1 : 0,
+        CDTLog(@"[qishui] cloud_stat HTTP %ld code=%ld 无 listen_duration body=%@",
+               (long)status, (long)code,
                [self qishuiSanitizedBodySummary:data]);
     }
 }
@@ -4611,9 +3956,6 @@ static NSNumber *CDTQQCloudListenTimeSec(NSDictionary *data) {
            CDTQishuiSyncEnabled() ? @"开" : @"关",
            CDTKugouSyncEnabled() ? @"开" : @"关",
            CDTSimpleLogEnabled() ? @"开" : @"关");
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        [self qishuiRefreshSignerConfigForce:NO overwriteToken:NO]; // 启动拉最新签名机地址+token
-    });
     [self pollStateFile];
     [self flushPendingSegments]; // 上次进程留下的待补段先补发
     [self flushQQPendingSegments];
@@ -4873,9 +4215,8 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
 @property (nonatomic, strong) UISwitch *qqSwitch;
 @property (nonatomic, strong) UISwitch *qishuiSwitch;
 @property (nonatomic, strong) UISwitch *kugouSwitch;
-@property (nonatomic, strong) UITextField *signerURLField;
-@property (nonatomic, strong) UITextField *signerTokenField;
-@property (nonatomic, assign) BOOL signerAutoFillAttempted;
+@property (nonatomic, strong) UITextField *qishuiDeviceIDField;
+@property (nonatomic, strong) UITextField *qishuiInstallIDField;
 // 0.6.16：云端官方数据异步刷新时直接更新的标签引用（主线程）。
 @property (nonatomic, strong) UILabel *neteaseCloudLabel;
 @property (nonatomic, strong) UILabel *qqMetric2Label;
@@ -5121,7 +4462,9 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
         metric1:[self durationText:[qishui[@"seconds"] integerValue]] caption1:@"本机已提交"
         metric2:[NSString stringWithFormat:@"%@", qishui[@"songs"]] caption2:@"歌曲数"
         cloud:[observer cloudStatTextForKey:@"qishui" fallback:@"汽水音乐本周云端听歌：—"]
-        desc:@"播放汽水音乐曲目达到有效时长后，插件会提交实际收听时长；云端时长取汽水官方 /luna/me/listen_stats 的本周与累计值，官方统计有延迟，以官方为准。"
+        desc:[[CDTObserver shared] qishuiFingerprintConfigured]
+            ? @"播放汽水音乐曲目达到有效时长后，插件会提交实际收听时长；云端时长取汽水官方 /luna/me/listen_stats 的本周与累计值，官方统计有延迟，以官方为准。"
+            : @"未填真机指纹，汽水时长可能不入账（先存待补）。请在下方「汽水设备指纹」填入你自己的 device_id 与 install_id，填好后自动补报。"
         pending:[observer qishuiPendingSegments].count
         on:CDTQishuiSyncEnabled() action:@selector(qishuiSwitchChanged) toggle:&toggle
         metric2Label:NULL cloudLabel:&cloudLabel];
@@ -5140,65 +4483,57 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
     self.kugouSwitch = toggle;
     self.kugouCloudLabel = cloudLabel;
 
-    // 汽水签名机设置：地址/token 存 NSUserDefaults，token 不进日志。
-    UIView *signerCard = [[UIView alloc] init];
-    signerCard.backgroundColor = UIColor.secondarySystemBackgroundColor;
-    signerCard.layer.cornerRadius = 22;
-    UILabel *signerTitle = [self label:@"汽水签名机"
-                                  font:[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]
-                                 color:UIColor.labelColor];
-    UILabel *signerDesc = [self label:@"汽水时长请求需动态签名。登录汽水并打开汽水时长开关后，地址与 token 自动填入，Cookie 不会发给签名服务。"
-                                 font:[UIFont systemFontOfSize:13]
-                                color:UIColor.secondaryLabelColor];
+    // 汽水设备指纹（0.6.19 用户自填）：device_id / install_id 存
+    // 本机 NSUserDefaults，不上传；未填时汽水段留待补并明示。
+    UIView *fingerprintCard = [[UIView alloc] init];
+    fingerprintCard.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    fingerprintCard.layer.cornerRadius = 22;
+    UILabel *fingerprintTitle = [self label:@"汽水设备指纹"
+                                       font:[UIFont systemFontOfSize:17 weight:UIFontWeightSemibold]
+                                      color:UIColor.labelColor];
+    BOOL fingerprintOK = [[CDTObserver shared] qishuiFingerprintConfigured];
+    UILabel *fingerprintDesc = [self label:fingerprintOK
+        ? @"已填写。汽水时长用你自己的真机指纹上报，两个号是一对，不要填反、不要用别人的号。"
+        : @"未填真机指纹，汽水时长可能不入账（先存待补）。请填入你自己的 device_id 与 install_id（两个 16 位纯数字，是一对、不要填反、不要用别人的号），获取方法见仓库 README，填好保存后自动补报。"
+                                      font:[UIFont systemFontOfSize:13]
+                                     color:fingerprintOK ? UIColor.secondaryLabelColor : UIColor.systemOrangeColor];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    UITextField *urlField = [[UITextField alloc] init];
-    urlField.placeholder = @"https://签名服务地址";
-    urlField.text = [defaults stringForKey:@"cdt.qishuiSignerManualURL"].length
-        ? [defaults stringForKey:@"cdt.qishuiSignerManualURL"]
-        : ([defaults stringForKey:@"cdt.qishuiSignerURL"] ?: @"");
-    urlField.keyboardType = UIKeyboardTypeURL;
-    urlField.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    urlField.autocorrectionType = UITextAutocorrectionTypeNo;
-    urlField.borderStyle = UITextBorderStyleRoundedRect;
-    urlField.font = [UIFont systemFontOfSize:14];
-    self.signerURLField = urlField;
-    UITextField *tokenField = [[UITextField alloc] init];
-    tokenField.placeholder = @"签名 token";
-    tokenField.text = [defaults stringForKey:@"cdt.qishuiSignerToken"] ?: @"";
-    tokenField.secureTextEntry = YES;
-    tokenField.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    tokenField.autocorrectionType = UITextAutocorrectionTypeNo;
-    tokenField.borderStyle = UITextBorderStyleRoundedRect;
-    tokenField.font = [UIFont systemFontOfSize:14];
-    self.signerTokenField = tokenField;
+    UITextField *deviceField = [[UITextField alloc] init];
+    deviceField.placeholder = @"device_id（16 位纯数字）";
+    deviceField.text = [defaults stringForKey:@"cdt.qishuiUserDeviceID"] ?: @"";
+    deviceField.keyboardType = UIKeyboardTypeNumberPad;
+    deviceField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    deviceField.autocorrectionType = UITextAutocorrectionTypeNo;
+    deviceField.borderStyle = UITextBorderStyleRoundedRect;
+    deviceField.font = [UIFont systemFontOfSize:14];
+    self.qishuiDeviceIDField = deviceField;
+    UITextField *installField = [[UITextField alloc] init];
+    installField.placeholder = @"install_id（16 位纯数字）";
+    installField.text = [defaults stringForKey:@"cdt.qishuiUserInstallID"] ?: @"";
+    installField.keyboardType = UIKeyboardTypeNumberPad;
+    installField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    installField.autocorrectionType = UITextAutocorrectionTypeNo;
+    installField.borderStyle = UITextBorderStyleRoundedRect;
+    installField.font = [UIFont systemFontOfSize:14];
+    self.qishuiInstallIDField = installField;
     UIButton *saveButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [saveButton setTitle:@"保存签名设置" forState:UIControlStateNormal];
+    [saveButton setTitle:@"保存指纹" forState:UIControlStateNormal];
     saveButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     [saveButton.heightAnchor constraintEqualToConstant:40].active = YES;
-    [saveButton addTarget:self action:@selector(saveSignerSettings)
+    [saveButton addTarget:self action:@selector(saveQishuiFingerprint)
         forControlEvents:UIControlEventTouchUpInside];
-    UIStackView *signerStack = [[UIStackView alloc] initWithArrangedSubviews:@[
-        signerTitle, signerDesc, urlField, tokenField, saveButton]];
-    signerStack.axis = UILayoutConstraintAxisVertical;
-    signerStack.spacing = 10;
-    signerStack.translatesAutoresizingMaskIntoConstraints = NO;
-    [signerCard addSubview:signerStack];
+    UIStackView *fingerprintStack = [[UIStackView alloc] initWithArrangedSubviews:@[
+        fingerprintTitle, fingerprintDesc, deviceField, installField, saveButton]];
+    fingerprintStack.axis = UILayoutConstraintAxisVertical;
+    fingerprintStack.spacing = 10;
+    fingerprintStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [fingerprintCard addSubview:fingerprintStack];
     [NSLayoutConstraint activateConstraints:@[
-        [signerStack.topAnchor constraintEqualToAnchor:signerCard.topAnchor constant:16],
-        [signerStack.leadingAnchor constraintEqualToAnchor:signerCard.leadingAnchor constant:16],
-        [signerStack.trailingAnchor constraintEqualToAnchor:signerCard.trailingAnchor constant:-16],
-        [signerStack.bottomAnchor constraintEqualToAnchor:signerCard.bottomAnchor constant:-16],
+        [fingerprintStack.topAnchor constraintEqualToAnchor:fingerprintCard.topAnchor constant:16],
+        [fingerprintStack.leadingAnchor constraintEqualToAnchor:fingerprintCard.leadingAnchor constant:16],
+        [fingerprintStack.trailingAnchor constraintEqualToAnchor:fingerprintCard.trailingAnchor constant:-16],
+        [fingerprintStack.bottomAnchor constraintEqualToAnchor:fingerprintCard.bottomAnchor constant:-16],
     ]];
-
-    // 已登录汽水+开关开但 token 还空：自动填入后刷新面板显示。
-    if (!self.signerAutoFillAttempted && CDTQishuiSyncEnabled()
-        && ![defaults stringForKey:@"cdt.qishuiSignerToken"].length) {
-        self.signerAutoFillAttempted = YES;
-        __weak typeof(self) weakSelf = self;
-        [[CDTObserver shared] qishuiAutoFillSignerConfigWithCompletion:^{
-            [weakSelf rebuild];
-        }];
-    }
 
     UIButton *logButton = [UIButton buttonWithType:UIButtonTypeSystem];
     logButton.backgroundColor = UIColor.secondarySystemBackgroundColor;
@@ -5211,7 +4546,7 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
         forControlEvents:UIControlEventTouchUpInside];
 
     UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:@[
-        header, neteaseCard, qqCard, qishuiCard, kugouCard, signerCard, logButton]];
+        header, neteaseCard, qqCard, qishuiCard, kugouCard, fingerprintCard, logButton]];
     content.axis = UILayoutConstraintAxisVertical;
     content.spacing = 12;
     [content setCustomSpacing:16 afterView:header];
@@ -5300,14 +4635,7 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
 - (void)qishuiSwitchChanged {
     [NSUserDefaults.standardUserDefaults setBool:self.qishuiSwitch.on forKey:@"cdt.qishuiSync"];
     CDTLog(@"[sync] 汽水时长同步%@", self.qishuiSwitch.on ? @"开" : @"关");
-    if (self.qishuiSwitch.on) {
-        // 开开关即自动填地址+token（已登录汽水时），填完补发待补。
-        __weak typeof(self) weakSelf = self;
-        [[CDTObserver shared] qishuiAutoFillSignerConfigWithCompletion:^{
-            [[CDTObserver shared] flushQishuiPendingSegments];
-            [weakSelf rebuild];
-        }];
-    }
+    if (self.qishuiSwitch.on) [[CDTObserver shared] flushQishuiPendingSegments];
     [self rebuild];
 }
 
@@ -5318,18 +4646,19 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
     [self rebuild];
 }
 
-- (void)saveSignerSettings {
+- (void)saveQishuiFingerprint {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSString *url = [self.signerURLField.text ?: @""
+    NSString *deviceID = [self.qishuiDeviceIDField.text ?: @""
         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSString *token = [self.signerTokenField.text ?: @""
+    NSString *installID = [self.qishuiInstallIDField.text ?: @""
         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    // 0.6.17：手动地址单独存，自动更新只改发布列表不覆盖手动值。
-    [defaults setObject:url forKey:@"cdt.qishuiSignerManualURL"];
-    [defaults setObject:token forKey:@"cdt.qishuiSignerToken"];
+    [defaults setObject:deviceID forKey:@"cdt.qishuiUserDeviceID"];
+    [defaults setObject:installID forKey:@"cdt.qishuiUserInstallID"];
     [self.view endEditing:YES];
-    CDTLog(@"[qishui] 签名设置已保存 configured=%@", (url.length && token.length) ? @"YES" : @"NO");
-    if (url.length && token.length) [[CDTObserver shared] flushQishuiPendingSegments];
+    BOOL ok = [[CDTObserver shared] qishuiFingerprintConfigured];
+    CDTLog(@"[qishui] 设备指纹已保存 configured=%@", ok ? @"YES" : @"NO");
+    [self rebuild];
+    if (ok) [[CDTObserver shared] flushQishuiPendingSegments];
 }
 
 - (void)dismiss { [self dismissViewControllerAnimated:YES completion:nil]; }
