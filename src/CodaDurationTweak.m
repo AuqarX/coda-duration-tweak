@@ -1,4 +1,8 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.18：签名机主通道切 Serveo 固定子域名（免费隧道地址轮换、
+//        寿命短，手机取签 HTTP 0 成串），白名单新增
+//        .serveousercontent.com（校验不放松）；双地址兜底不变
+//        （Serveo 主、Pinggy 备）。
 // 0.6.17：签名机双地址兜底——signer-url.txt 可多行（第一行
 //        localhost.run 主地址、第二行 Pinggy 备地址，末行可为轮换
 //        token），白名单新增 .app.lhr.life（https、无 user/pass/
@@ -161,7 +165,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.17";
+static NSString *const CDTVersion = @"0.6.18";
 
 // ---------------------------------------------------------------- 日志
 
@@ -3017,7 +3021,8 @@ static NSString *CDTBuiltInSignerToken(void) {
     if (!trimmed.length || trimmed.length > 128) return nil;
     NSURL *url = [NSURL URLWithString:trimmed];
     NSString *host = url.host.lowercaseString ?: @"";
-    BOOL hostOK = [host hasSuffix:@".app.lhr.life"]
+    BOOL hostOK = [host hasSuffix:@".serveousercontent.com"]
+        || [host hasSuffix:@".app.lhr.life"]
         || [host hasSuffix:@".run.pinggy-free.link"]
         || [host hasSuffix:@".pinggy.link"];
     if (![url.scheme.lowercaseString isEqualToString:@"https"] || !hostOK
