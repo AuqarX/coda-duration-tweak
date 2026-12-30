@@ -1,4 +1,12 @@
 // CodaDurationTweak — 网易云 + QQ + 汽水 + 酷狗四平台时长同步 + 同步开关 + 简易日志
+// 0.6.17：签名机双地址兜底——signer-url.txt 可多行（第一行
+//        localhost.run 主地址、第二行 Pinggy 备地址，末行可为轮换
+//        token），白名单新增 .app.lhr.life（https、无 user/pass/
+//        port/path 校验不放松）；取签按发布列表顺序逐个尝试，失败
+//        自动切下一地址，不再一失败就覆盖成单一地址锁死。优先级：
+//        发布列表为主、面板手动填的地址作兜底且自动更新不覆盖手动值
+//        （手动地址可能是用户实测可达的通道，覆盖会重演 12-30 下午
+//        手动 lhr 被自动更新回 Pinggy 后 HTTP 0 成串）。
 // 0.6.16：四平台云端听歌数据接入——面板不再写死占位符，打开面板时异步
 //        （各平台 60 秒节流）拉真实官方云端统计并回主线程更新 UILabel：
 //        a) 网易云：eapi /v1/user/detail/{uid} 的 listenSongs（累计听歌数），
@@ -153,7 +161,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <compression.h>
 
-static NSString *const CDTVersion = @"0.6.16";
+static NSString *const CDTVersion = @"0.6.17";
 
 // ---------------------------------------------------------------- 日志
 
@@ -551,6 +559,8 @@ static NSData *CDTNCBLEncrypt(NSData *meta, NSData *body) {
 - (void)recordStatsPlatform:(NSString *)platform seconds:(NSInteger)seconds trackKey:(NSString *)trackKey;
 - (NSDictionary *)statsForPlatform:(NSString *)platform;
 - (void)qishuiAutoFillSignerConfigWithCompletion:(void (^)(void))completion;
+- (NSString *)qishuiValidatedSignerURL:(NSString *)candidate;
+- (NSArray<NSString *> *)qishuiSignerCandidates;
 // 0.6.16：云端官方听歌数据（异步、主线程回调、60 秒节流）。
 - (NSString *)cloudStatTextForKey:(NSString *)key fallback:(NSString *)fallback;
 - (void)refreshCloudStatsForce:(BOOL)force completion:(void (^)(void))completion;
@@ -2999,6 +3009,47 @@ static NSString *CDTBuiltInSignerToken(void) {
     return YES;
 }
 
+// 0.6.17：签名机地址统一校验（https、白名单后缀、无 user/pass/port/
+// path、长度上限），合法返回规范化 https://host，否则 nil。
+- (NSString *)qishuiValidatedSignerURL:(NSString *)candidate {
+    NSString *trimmed = [candidate ?: @""
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length || trimmed.length > 128) return nil;
+    NSURL *url = [NSURL URLWithString:trimmed];
+    NSString *host = url.host.lowercaseString ?: @"";
+    BOOL hostOK = [host hasSuffix:@".app.lhr.life"]
+        || [host hasSuffix:@".run.pinggy-free.link"]
+        || [host hasSuffix:@".pinggy.link"];
+    if (![url.scheme.lowercaseString isEqualToString:@"https"] || !hostOK
+        || url.user.length || url.password.length || url.port
+        || (url.path.length && ![url.path isEqualToString:@"/"]))
+        return nil;
+    return [NSString stringWithFormat:@"https://%@", host];
+}
+
+// 0.6.17：取签候选按序 = 发布列表（lhr 主、Pinggy 备）+ 手动地址兜底
+// + 旧版单地址存量（升级迁移，防手动值丢失），去重保序。
+- (NSArray<NSString *> *)qishuiSignerCandidates {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    id stored = [defaults objectForKey:@"cdt.qishuiSignerURLs"];
+    if ([stored isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)stored) {
+            if (![item isKindOfClass:[NSString class]]) continue;
+            NSString *clean = [self qishuiValidatedSignerURL:item];
+            if (clean && ![candidates containsObject:clean])
+                [candidates addObject:clean];
+        }
+    }
+    for (NSString *key in @[@"cdt.qishuiSignerManualURL", @"cdt.qishuiSignerURL"]) {
+        NSString *clean = [self qishuiValidatedSignerURL:
+            [defaults stringForKey:key] ?: @""];
+        if (clean && ![candidates containsObject:clean])
+            [candidates addObject:clean];
+    }
+    return candidates;
+}
+
 // 拉最新签名机地址+token 并校验后填入（节流 10 分钟，force 跳过）。
 // 地址校验：https、Pinggy 后缀、无 user/pass/端口/路径、长度上限，
 // 防地址源被篡改把 token 发给假签名机。token 只在已登录汽水且
@@ -3049,7 +3100,7 @@ static NSString *CDTBuiltInSignerToken(void) {
         [NSString stringWithFormat:CDTSignerURLSourceRaw, (long long)now],
         [NSString stringWithFormat:CDTSignerURLSourceGhfast, (long long)now],
     ]];
-    NSString *host = @"";
+    NSArray<NSString *> *signerURLs = nil;
     NSArray<NSString *> *fields = nil;
     for (NSUInteger i = 0; i < sources.count; i++) {
         NSURL *sourceURL = [NSURL URLWithString:sources[i]];
@@ -3064,7 +3115,7 @@ static NSString *CDTBuiltInSignerToken(void) {
         NSDictionary *response = [self qishuiHTTP:req];
         NSData *data = response[@"data"];
         if (response[@"error"] || [response[@"status"] integerValue] != 200
-            || !data.length || data.length > 512)
+            || !data.length || data.length > 1024)
             continue;
         // 同一套安全校验对 SHA 源与 main 兜底源一视同仁（https、Pinggy
         // 后缀、无 user/pass/port/path、长度、token 字符集与长度）。
@@ -3074,17 +3125,15 @@ static NSString *CDTBuiltInSignerToken(void) {
             NSCharacterSet.whitespaceAndNewlineCharacterSet];
         NSMutableArray<NSString *> *parsed = [NSMutableArray array];
         for (NSString *line in lines) if (line.length) [parsed addObject:line];
-        NSString *candidate = parsed.firstObject ?: @"";
-        NSURL *url = [NSURL URLWithString:candidate];
-        NSString *candidateHost = url.host.lowercaseString ?: @"";
-        BOOL hostOK = [candidateHost hasSuffix:@".run.pinggy-free.link"]
-            || [candidateHost hasSuffix:@".pinggy.link"];
-        if (![url.scheme.lowercaseString isEqualToString:@"https"] || !hostOK
-            || url.user.length || url.password.length || url.port
-            || (url.path.length && ![url.path isEqualToString:@"/"])) {
-            continue;
+        // 0.6.17：多行解析——逐行校验收集地址（保序去重），非地址行
+        // 留作 token 候选；至少一条合法地址才接受该源。
+        NSMutableArray<NSString *> *urls = [NSMutableArray array];
+        for (NSString *line in parsed) {
+            NSString *clean = [self qishuiValidatedSignerURL:line];
+            if (clean && ![urls containsObject:clean]) [urls addObject:clean];
         }
-        host = candidateHost;
+        if (!urls.count) continue;
+        signerURLs = urls;
         fields = parsed;
         break;
     }
@@ -3093,13 +3142,26 @@ static NSString *CDTBuiltInSignerToken(void) {
         return [self qishuiFillBuiltInTokenIfNeeded];
     }
     BOOL changed = NO;
-    NSString *clean = [NSString stringWithFormat:@"https://%@", host];
-    if (![clean isEqualToString:[defaults stringForKey:@"cdt.qishuiSignerURL"] ?: @""]) {
-        [defaults setObject:clean forKey:@"cdt.qishuiSignerURL"];
-        CDTLog(@"[qishui] 签名机地址已自动更新");
+    // 升级迁移：旧单地址不在新列表且无手动值时，先存为手动兜底再覆盖
+    // 兼容键，防用户手动填的可达地址被自动更新冲掉。
+    NSString *legacy = [self qishuiValidatedSignerURL:
+        [defaults stringForKey:@"cdt.qishuiSignerURL"] ?: @""];
+    if (legacy && ![signerURLs containsObject:legacy]
+        && ![defaults stringForKey:@"cdt.qishuiSignerManualURL"].length)
+        [defaults setObject:legacy forKey:@"cdt.qishuiSignerManualURL"];
+    NSArray *oldURLs = [defaults objectForKey:@"cdt.qishuiSignerURLs"];
+    if (![signerURLs isEqual:oldURLs]) {
+        [defaults setObject:signerURLs forKey:@"cdt.qishuiSignerURLs"];
+        [defaults setObject:signerURLs.firstObject ?: @""
+                     forKey:@"cdt.qishuiSignerURL"];
+        CDTLog(@"[qishui] 签名机地址已自动更新（%lu 条）",
+               (unsigned long)signerURLs.count);
         changed = YES;
     }
-    NSString *remoteToken = fields.count > 1 ? fields[1] : @"";
+    NSString *remoteToken = @"";
+    for (NSString *line in fields) {
+        if (![self qishuiValidatedSignerURL:line]) { remoteToken = line; break; }
+    }
     NSCharacterSet *tokenBad = [NSCharacterSet characterSetWithCharactersInString:
         @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"].invertedSet;
     BOOL tokenOK = remoteToken.length >= 16 && remoteToken.length <= 128
@@ -3135,10 +3197,9 @@ static NSString *CDTBuiltInSignerToken(void) {
                               retried:(BOOL)retried
                            logFailure:(BOOL)logFailure {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    NSString *base = [[defaults stringForKey:@"cdt.qishuiSignerURL"] ?: @""
-        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSArray<NSString *> *candidates = [self qishuiSignerCandidates];
     NSString *token = [defaults stringForKey:@"cdt.qishuiSignerToken"] ?: @"";
-    if ((!token.length || !base.length) && !retried && allowRefresh) {
+    if ((!token.length || !candidates.count) && !retried && allowRefresh) {
         // 登录汽水+开关开时自动填 token/地址，再重试一次。
         [self qishuiRefreshSignerConfigForce:YES overwriteToken:NO];
         return [self qishuiApplySignatureToRequest:request bodyData:bodyData
@@ -3148,11 +3209,10 @@ static NSString *CDTBuiltInSignerToken(void) {
         if (logFailure) CDTLog(@"[qishui] 签名机 token 未自动填入（未登录汽水或开关关），留待补");
         return NO;
     }
-    if (!base.length) {
+    if (!candidates.count) {
         if (logFailure) CDTLog(@"[qishui] 签名机地址未取到，留待补");
         return NO;
     }
-    while ([base hasSuffix:@"/"]) base = [base substringToIndex:base.length - 1];
     NSString *body = [[NSString alloc] initWithData:bodyData
                                            encoding:NSUTF8StringEncoding] ?: @"";
     // deviceId 与 URL device_id 同一 16 位值，签名机据此 re-init bdms，
@@ -3166,26 +3226,37 @@ static NSString *CDTBuiltInSignerToken(void) {
     NSData *payloadData = [NSJSONSerialization dataWithJSONObject:payload
                                                           options:0 error:nil];
     if (!payloadData) return NO;
-    NSMutableURLRequest *signRequest = [NSMutableURLRequest requestWithURL:
-        [NSURL URLWithString:[base stringByAppendingString:@"/sign"]]];
-    signRequest.HTTPMethod = @"POST";
-    [signRequest setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    [signRequest setValue:token forHTTPHeaderField:@"x-signer-token"];
-    signRequest.HTTPBody = payloadData;
-    NSDictionary *response = allowRefresh
-        ? [self qishuiHTTP:signRequest]
-        : [self qishuiHTTP:signRequest timeout:8];
-    NSInteger status = [response[@"status"] integerValue];
-    id parsed = response[@"data"]
-        ? [NSJSONSerialization JSONObjectWithData:response[@"data"] options:0 error:nil]
-        : nil;
-    NSDictionary *headers = [parsed isKindOfClass:[NSDictionary class]]
-        ? parsed[@"headers"] : nil;
-    if (response[@"error"] || status != 200
-        || ![headers isKindOfClass:[NSDictionary class]]
-        || ![headers[@"X-Helios"] length] || ![headers[@"X-Medusa"] length]) {
-        if (logFailure) CDTLog(@"[qishui] 取签名失败 HTTP %ld，留待补", (long)status);
-        // 地址/token 可能已轮换：强制拉新配置覆盖，变了立即重试一次。
+    // 0.6.17：候选地址按序逐个尝试（lhr 主、Pinggy 备、手动兜底），
+    // 单个失败切下一个；全部失败才强制拉新配置重试一轮。
+    NSDictionary *headers = nil;
+    NSInteger lastStatus = 0;
+    for (NSString *base in candidates) {
+        NSMutableURLRequest *signRequest = [NSMutableURLRequest requestWithURL:
+            [NSURL URLWithString:[base stringByAppendingString:@"/sign"]]];
+        signRequest.HTTPMethod = @"POST";
+        [signRequest setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        [signRequest setValue:token forHTTPHeaderField:@"x-signer-token"];
+        signRequest.HTTPBody = payloadData;
+        // lhr 免费档限速延迟可达十余秒，主链路给 25 秒；试探请求 10 秒。
+        NSDictionary *response = [self qishuiHTTP:signRequest
+                                          timeout:allowRefresh ? 25 : 10];
+        lastStatus = [response[@"status"] integerValue];
+        id parsed = response[@"data"]
+            ? [NSJSONSerialization JSONObjectWithData:response[@"data"] options:0 error:nil]
+            : nil;
+        NSDictionary *candidateHeaders = [parsed isKindOfClass:[NSDictionary class]]
+            ? parsed[@"headers"] : nil;
+        if (!response[@"error"] && lastStatus == 200
+            && [candidateHeaders isKindOfClass:[NSDictionary class]]
+            && [candidateHeaders[@"X-Helios"] length]
+            && [candidateHeaders[@"X-Medusa"] length]) {
+            headers = candidateHeaders;
+            break;
+        }
+    }
+    if (!headers) {
+        if (logFailure) CDTLog(@"[qishui] 取签名失败 HTTP %ld（%lu 个地址均失败），留待补",
+                               (long)lastStatus, (unsigned long)candidates.count);
         if (allowRefresh && !retried
             && [self qishuiRefreshSignerConfigForce:YES overwriteToken:YES])
             return [self qishuiApplySignatureToRequest:request bodyData:bodyData
@@ -5077,7 +5148,9 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     UITextField *urlField = [[UITextField alloc] init];
     urlField.placeholder = @"https://签名服务地址";
-    urlField.text = [defaults stringForKey:@"cdt.qishuiSignerURL"] ?: @"";
+    urlField.text = [defaults stringForKey:@"cdt.qishuiSignerManualURL"].length
+        ? [defaults stringForKey:@"cdt.qishuiSignerManualURL"]
+        : ([defaults stringForKey:@"cdt.qishuiSignerURL"] ?: @"");
     urlField.keyboardType = UIKeyboardTypeURL;
     urlField.autocapitalizationType = UITextAutocapitalizationTypeNone;
     urlField.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -5246,7 +5319,8 @@ static NSString *CDTLogFilterTitle(CDTLogFilter filter) {
         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSString *token = [self.signerTokenField.text ?: @""
         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    [defaults setObject:url forKey:@"cdt.qishuiSignerURL"];
+    // 0.6.17：手动地址单独存，自动更新只改发布列表不覆盖手动值。
+    [defaults setObject:url forKey:@"cdt.qishuiSignerManualURL"];
     [defaults setObject:token forKey:@"cdt.qishuiSignerToken"];
     [self.view endEditing:YES];
     CDTLog(@"[qishui] 签名设置已保存 configured=%@", (url.length && token.length) ? @"YES" : @"NO");
